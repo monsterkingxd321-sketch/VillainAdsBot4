@@ -6,6 +6,9 @@ from pymongo import MongoClient
 from concurrent.futures import ThreadPoolExecutor
 
 _db_executor = ThreadPoolExecutor(max_workers=5)
+# Single-worker ordered executor for document writes: guarantees strict FIFO
+# write ordering per user/session without ever blocking the asyncio event loop.
+_db_write_executor = ThreadPoolExecutor(max_workers=1)
 from villain_ads_bot import config
 
 logger = logging.getLogger(__name__)
@@ -18,6 +21,11 @@ def _copy_doc(doc):
     if isinstance(doc, dict):
         return {k: _copy_doc(v) for k, v in doc.items()}
     if isinstance(doc, list):
+        if not doc:
+            return []
+        first = doc[0]
+        if isinstance(first, (int, float, str, bool)) and all(isinstance(x, (int, float, str, bool)) for x in doc):
+            return list(doc)
         return [_copy_doc(v) for v in doc]
     return doc
 
@@ -145,13 +153,15 @@ def save_user(user_data: Dict[str, Any]):
     # Update cache immediately for instant bot response
     _user_cache[uid] = (time.time() + 15.0, _copy_doc(snapshot))
     
-    # Write SYNCHRONOUSLY. An asynchronous whole document write can land
-    # out of order and silently lose the newer value (money / settings).
+    # Enqueue on the single-worker FIFO writer so writes never block the event loop
+    # and always land in exact chronological order.
     if _db is not None:
-        try:
-            _db.users.replace_one({"user_id": uid}, snapshot, upsert=True)
-        except Exception as e:
-            logger.error(f"save_user({uid}) failed: {e}")
+        def _write():
+            try:
+                _db.users.replace_one({"user_id": uid}, snapshot, upsert=True)
+            except Exception as e:
+                logger.error(f"save_user({uid}) failed: {e}")
+        _db_write_executor.submit(_write)
 
 def get_all_users() -> List[Dict[str, Any]]:
     return list(_db.users.find({}))
@@ -277,34 +287,39 @@ def save_session(session_data: Dict[str, Any]):
             alt = s_str.lstrip("+") if s_str.startswith("+") else f"+{s_str}"
             _cached_sessions[alt] = {'data': _copy_doc(snapshot), 'time': time.time()}
 
+    # Invalidate only affected user's cache entries (plus global None entries)
+    uid_val = snapshot.get("user_id")
+    for k in (f"{uid_val}_False", f"{uid_val}_True", "None_False", "None_True"):
+        _cached_get_sessions.pop(k, None)
+
     if _db is not None:
-        try:
-            doc_id = snapshot.get("_id")
-            update_data = {k: v for k, v in snapshot.items() if k != "_id"}
-            if doc_id:
-                _db.sessions.update_one(
-                    {"_id": doc_id},
-                    {"$set": update_data},
-                    upsert=True
-                )
-            else:
-                filters = []
-                if sid:
-                    sid_s = str(sid).strip()
-                    filters.extend([{"session_id": sid_s}, {"session_id": sid_s.lstrip("+")}, {"session_id": f"+{sid_s.lstrip('+')}"}])
-                if phone:
-                    p_s = str(phone).strip()
-                    filters.extend([{"phone": p_s}, {"phone": p_s.lstrip("+")}, {"phone": f"+{p_s.lstrip('+')}"}])
-                filter_q = {"$or": filters} if filters else {"session_id": str(sid or phone)}
-                _db.sessions.update_one(
-                    filter_q,
-                    {"$set": update_data},
-                    upsert=True
-                )
-        except Exception as e:
-            logger.error(f"save_session({snapshot.get('session_id')}) failed: {e}")
-        finally:
-            _cached_get_sessions.clear()
+        def _write_sess():
+            try:
+                doc_id = snapshot.get("_id")
+                update_data = {k: v for k, v in snapshot.items() if k != "_id"}
+                if doc_id:
+                    _db.sessions.update_one(
+                        {"_id": doc_id},
+                        {"$set": update_data},
+                        upsert=True
+                    )
+                else:
+                    filters = []
+                    if sid:
+                        sid_s = str(sid).strip()
+                        filters.extend([{"session_id": sid_s}, {"session_id": sid_s.lstrip("+")}, {"session_id": f"+{sid_s.lstrip('+')}"}])
+                    if phone:
+                        p_s = str(phone).strip()
+                        filters.extend([{"phone": p_s}, {"phone": p_s.lstrip("+")}, {"phone": f"+{p_s.lstrip('+')}"}])
+                    filter_q = {"$or": filters} if filters else {"session_id": str(sid or phone)}
+                    _db.sessions.update_one(
+                        filter_q,
+                        {"$set": update_data},
+                        upsert=True
+                    )
+            except Exception as e:
+                logger.error(f"save_session({snapshot.get('session_id')}) failed: {e}")
+        _db_write_executor.submit(_write_sess)
 
 def add_welcomed_user(session_id: str, user_id: int):
     """
@@ -325,13 +340,15 @@ def add_welcomed_user(session_id: str, user_id: int):
                 w_users.append(user_id)
                 
     if _db is not None:
-        try:
-            _db.sessions.update_one(
-                {"$or": [{"session_id": session_id_str}, {"phone": session_id_str}, {"session_id": alt}, {"phone": alt}]},
-                {"$addToSet": {"stats.welcomed_users": user_id}}
-            )
-        except Exception as e:
-            logger.debug(f"add_welcomed_user note: {e}")
+        def _write_welcome():
+            try:
+                _db.sessions.update_one(
+                    {"$or": [{"session_id": session_id_str}, {"phone": session_id_str}, {"session_id": alt}, {"phone": alt}]},
+                    {"$addToSet": {"stats.welcomed_users": user_id}}
+                )
+            except Exception as e:
+                logger.debug(f"add_welcomed_user note: {e}")
+        _db_write_executor.submit(_write_welcome)
 
 
 def delete_session(session_id: str):

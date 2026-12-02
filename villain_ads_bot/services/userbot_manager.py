@@ -258,33 +258,39 @@ async def start_all_running_bots():
     """
     logger.info("Resuming previously active userbots...")
     try:
-        imported, skipped, _records = import_sessions_from_disk()
+        imported, skipped, _records = await asyncio.to_thread(import_sessions_from_disk)
         if imported:
             logger.info(f"Registered {imported} account(s) discovered in the session files on disk.")
     except Exception as e:
         logger.warning(f"Could not import sessions from disk on startup: {e}")
     sessions = database.get_sessions()
     
+    to_start = [
+        s for s in sessions
+        if s.get("status") in ("running", "authorized", "active", "started")
+    ]
+    sem = asyncio.Semaphore(5)
     running_count = 0
-    for s in sessions:
-        if s.get("status") in ("running", "authorized", "active", "started"):
-            session_id = s["session_id"]
+
+    async def _resume_one(s):
+        nonlocal running_count
+        session_id = s["session_id"]
+        async with sem:
             try:
-                # Check limit before trying to start
                 if not can_start_more_bots():
                     logger.warning(f"Resuming aborted for userbot {session_id} because the limit of {config.MAX_RUNNING_USERBOTS} active bots was reached.")
                     s["status"] = "stopped"
                     database.save_session(s)
-                    continue
-
-                # Start userbots sequentially with a small delay to avoid network/loop congestion
+                    return
                 success = await start_userbot(session_id)
                 if success:
                     running_count += 1
-                await asyncio.sleep(1.5)
             except Exception as e:
                 logger.error(f"Error resuming userbot {session_id} on startup: {e}")
-                
+
+    if to_start:
+        await asyncio.gather(*[_resume_one(s) for s in to_start], return_exceptions=True)
+
     logger.info(f"Resumed {running_count} userbot(s).")
 
 async def remove_userbot(session_id: str):

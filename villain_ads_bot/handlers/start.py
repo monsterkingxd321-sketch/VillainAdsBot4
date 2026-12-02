@@ -15,25 +15,27 @@ async def check_onboarding(client, event) -> bool:
     """
     user_id = event.sender_id
     user = database.get_user(user_id)
-    
+    is_new = user is None
+
     if not user:
         user = models.create_default_user(user_id)
-        
-    try:
-        sender = await event.get_sender()
-        if sender:
-            if getattr(sender, "username", None):
-                user["username"] = sender.username
-            if getattr(sender, "first_name", None):
-                user["first_name"] = sender.first_name
-            if getattr(sender, "last_name", None):
-                user["last_name"] = sender.last_name
-            if getattr(sender, "access_hash", None):
-                user["access_hash"] = sender.access_hash
-    except Exception:
-        pass
-        
-    database.save_user(user)
+
+    changed = is_new
+    # Only fetch sender from Telegram if new user or profile fields are missing
+    if is_new or not user.get("first_name") or user.get("access_hash") is None:
+        try:
+            sender = await event.get_sender()
+            if sender:
+                for field in ("username", "first_name", "last_name", "access_hash"):
+                    val = getattr(sender, field, None)
+                    if val is not None and user.get(field) != val:
+                        user[field] = val
+                        changed = True
+        except Exception:
+            pass
+
+    if changed:
+        database.save_user(user)
         
     if not user.get("language"):
         # Show Language Selection Buttons
