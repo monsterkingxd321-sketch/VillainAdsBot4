@@ -957,6 +957,80 @@ async def join_channel_detailed(client: TelegramClient, ch: str) -> tuple:
         return False, "Invalid link format"
         
     try:
+        addlist_match = re.search(
+            r'(?:(?:t\.me|telegram\.(?:me|dog|org))/addlist/|tg://addlist\?slug=)([a-zA-Z0-9_-]+)',
+            ch_clean,
+            re.IGNORECASE,
+        )
+        if addlist_match:
+            from telethon.tl.functions.chatlists import CheckChatlistInviteRequest, JoinChatlistInviteRequest
+            from telethon.tl.types.chatlists import ChatlistInvite, ChatlistInviteAlready
+            from telethon.tl.types import (
+                PeerChannel, PeerChat, PeerUser,
+                InputPeerChannel, InputPeerChat, InputPeerUser,
+            )
+
+            slug = addlist_match.group(1).strip()
+            invite_res = await client(CheckChatlistInviteRequest(slug=slug))
+
+            if isinstance(invite_res, ChatlistInviteAlready):
+                raw_peers = list(getattr(invite_res, "missing_peers", None) or [])
+                if not raw_peers:
+                    return True, "Already joined all chats in addlist"
+            elif isinstance(invite_res, ChatlistInvite):
+                raw_peers = list(getattr(invite_res, "peers", None) or [])
+            else:
+                raw_peers = []
+
+            chat_map = {c.id: c for c in (getattr(invite_res, "chats", None) or [])}
+            user_map = {u.id: u for u in (getattr(invite_res, "users", None) or [])}
+
+            input_peers = []
+            channel_peers = []
+            for p in raw_peers:
+                if isinstance(p, PeerChannel) and p.channel_id in chat_map:
+                    c = chat_map[p.channel_id]
+                    ah = getattr(c, "access_hash", None)
+                    if ah is not None:
+                        ip = InputPeerChannel(c.id, ah)
+                        input_peers.append(ip)
+                        channel_peers.append(ip)
+                elif isinstance(p, PeerChat) and p.chat_id in chat_map:
+                    input_peers.append(InputPeerChat(p.chat_id))
+                elif isinstance(p, PeerUser) and p.user_id in user_map:
+                    u = user_map[p.user_id]
+                    ah = getattr(u, "access_hash", None)
+                    if ah is not None:
+                        input_peers.append(InputPeerUser(u.id, ah))
+
+            if not input_peers:
+                return False, "No joinable chats found in addlist"
+
+            try:
+                await client(JoinChatlistInviteRequest(slug=slug, peers=input_peers))
+                logger.info(f"Successfully joined addlist {slug} ({len(input_peers)} chats)")
+                return True, f"Joined addlist ({len(input_peers)} chats)"
+            except Exception as e_addlist:
+                if _flood_wait_seconds(e_addlist):
+                    raise
+                # Non-premium accounts often hit CHATLISTS_TOO_REACHED (max 2 folders);
+                # fall back to joining each channel/group individually.
+                if channel_peers:
+                    joined_cnt = 0
+                    for ip in channel_peers:
+                        try:
+                            await client(JoinChannelRequest(ip))
+                            joined_cnt += 1
+                        except Exception as e_ch:
+                            if _flood_wait_seconds(e_ch):
+                                raise
+                            if "already" in str(e_ch).lower() or "user_already_participant" in str(e_ch).lower():
+                                joined_cnt += 1
+                        await asyncio.sleep(1.0)
+                    if joined_cnt > 0:
+                        return True, f"Joined {joined_cnt}/{len(channel_peers)} chats from addlist"
+                raise e_addlist
+
         join_hash_match = re.search(r'(?:(?:t\.me|telegram\.(?:me|dog|org))/(?:joinchat/|\+)|tg://join\?invite=|^[+]|^joinchat/)([a-zA-Z0-9_-]+)', ch_clean, re.IGNORECASE)
         
         if join_hash_match:
