@@ -4259,21 +4259,24 @@ def register_handlers(client):
                 agg_rem = max(0, total_ops - agg_joined - agg_failed)
                 done_bots = sum(1 for st in per_bot_state.values() if st.get("done"))
                 try:
-                    await progress_msg.edit(
-                        f"<blockquote><b>⚡ Parallel Group Joining...</b> <code>({done_bots}/{len(running_phones)} bots done)</code>\n\n"
-                        f"✅ <b>Joined :</b> <b>{agg_joined}</b> / <b>{total_ops}</b>\n"
-                        f"❌ <b>Failed :</b> <b>{agg_failed}</b>\n"
-                        f"⏳ <b>Remaining :</b> <b>{agg_rem}</b>"
-                        + (f"\n⏸️ <b>Flood waits :</b> <b>{agg_flood}</b> (<code>{agg_wait}s</code> waited)" if agg_flood else "")
-                        + "</blockquote>",
-                        parse_mode="html"
+                    await asyncio.wait_for(
+                        progress_msg.edit(
+                            f"<blockquote><b>⚡ Parallel Group Joining...</b> <code>({done_bots}/{len(running_phones)} bots done)</code>\n\n"
+                            f"✅ <b>Joined :</b> <b>{agg_joined}</b> / <b>{total_ops}</b>\n"
+                            f"❌ <b>Failed :</b> <b>{agg_failed}</b>\n"
+                            f"⏳ <b>Remaining :</b> <b>{agg_rem}</b>"
+                            + (f"\n⏸️ <b>Flood waits :</b> <b>{agg_flood}</b> (<code>{agg_wait}s</code> waited)" if agg_flood else "")
+                            + "</blockquote>",
+                            parse_mode="html"
+                        ),
+                        timeout=8.0,
                     )
                 except Exception:
                     pass
 
             async def _join_one_bot(phone_num):
                 bot_obj = userbot_manager.find_running_bot(phone_num)
-                if not bot_obj:
+                if not bot_obj or not bot_obj.client:
                     return None
                 per_bot_state[phone_num] = {"joined": 0, "failed": 0, "flood_waits": 0, "wait_total": 0, "done": False}
 
@@ -4294,6 +4297,7 @@ def register_handlers(client):
                 )
                 per_bot_state[phone_num]["done"] = True
                 bot_obj.groups_cache_time = 0
+                await _maybe_update_progress(force=True)
                 return res
 
             bot_results = await asyncio.gather(
@@ -4525,25 +4529,38 @@ def register_handlers(client):
             
             if len(links) == 1:
                 link = links[0]
-                progress_msg = await event.reply("⏳ <b>Joining Group & Voice Chat, Please Wait...</b>", parse_mode="html")
-                success = await join_channel_single(bot_obj.client, link)
+                progress_msg = await event.reply("⏳ <b>Joining Group...</b>", parse_mode="html")
+                join_t = 90.0 if "addlist" in link.lower() else 35.0
+                try:
+                    success, join_reason = await asyncio.wait_for(join_channel_detailed(bot_obj.client, link), timeout=join_t)
+                except asyncio.TimeoutError:
+                    success, join_reason = False, "Connection timed out"
+                except Exception as j_err:
+                    success, join_reason = False, str(j_err)
                 if success:
                     bot_obj.groups_cache_time = 0
-                    vc_success, vc_msg = await bot_obj.join_voice_chat(link)
-                    try:
-                        await progress_msg.delete()
-                    except Exception:
-                        pass
-                    if vc_success:
-                        flash = f"<blockquote><b>» 🎙️ Successfully Joined Group & Voice Chat!</b>\n\n• <b>Target :</b> <code>{link}</code>\n• {vc_msg}</blockquote>"
+                    if "addlist" in link.lower():
+                        try:
+                            await progress_msg.delete()
+                        except Exception:
+                            pass
+                        flash = f"<blockquote><b>» ✅ Successfully Joined Addlist!</b>\n\n• <b>Target :</b> <code>{link}</code>\n• {join_reason}</blockquote>"
                     else:
-                        flash = f"<blockquote><b>» ✅ Successfully Joined Group!</b>\n\n• <b>Target :</b> <code>{link}</code>\n• ℹ️ <b>Voice Chat :</b> <i>{vc_msg}</i></blockquote>"
+                        vc_success, vc_msg = await bot_obj.join_voice_chat(link)
+                        try:
+                            await progress_msg.delete()
+                        except Exception:
+                            pass
+                        if vc_success:
+                            flash = f"<blockquote><b>» 🎙️ Successfully Joined Group & Voice Chat!</b>\n\n• <b>Target :</b> <code>{link}</code>\n• {vc_msg}</blockquote>"
+                        else:
+                            flash = f"<blockquote><b>» ✅ Successfully Joined Group!</b>\n\n• <b>Target :</b> <code>{link}</code>\n• ℹ️ <b>Voice Chat :</b> <i>{vc_msg}</i></blockquote>"
                 else:
                     try:
                         await progress_msg.delete()
                     except Exception:
                         pass
-                    flash = f"<blockquote><b>» ❌ Failed To Join Group</b>\n\n• <b>Target :</b> <code>{link}</code>\n• <i>Make Sure The Link Is Valid Or Not Expired.</i></blockquote>"
+                    flash = f"<blockquote><b>» ❌ Failed To Join Group</b>\n\n• <b>Target :</b> <code>{link}</code>\n• <i>{join_reason}</i></blockquote>"
             else:
                 progress_msg = await event.reply(
                     f"⏳ <b>Joining {len(links)} Groups...</b> <code>(0/{len(links)})</code>",

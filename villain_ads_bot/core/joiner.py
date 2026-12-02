@@ -15,8 +15,8 @@ logger = logging.getLogger(__name__)
 
 # Default pause between two join requests (safe delay to prevent Telegram flood limits)
 DEFAULT_DELAY = 1.5
-# Maximum time we are willing to wait for a single flood wait
-MAX_FLOOD_WAIT = 900
+# Maximum time we are willing to wait for a single flood wait (prevents freezing for 15+ mins)
+MAX_FLOOD_WAIT = 120
 
 
 def _flood_seconds(exc) -> int:
@@ -46,48 +46,74 @@ async def join_many(client, links, progress_msg=None, delay: float = DEFAULT_DEL
 
     for index, link in enumerate(links, 1):
         remaining = total - index + 1
+        join_timeout = 90.0 if "addlist" in str(link).lower() else 35.0
         try:
-            ok, reason = await join_channel_detailed(client, link)
+            ok, reason = await asyncio.wait_for(join_channel_detailed(client, link), timeout=join_timeout)
             if ok:
                 joined += 1
             else:
                 failed += 1
                 failure_reasons.append(f"{link}: {reason}")
+        except asyncio.TimeoutError:
+            logger.warning(f"Timed out joining {link} ({index}/{total})")
+            failed += 1
+            failure_reasons.append(f"{link}: Connection timed out")
         except Exception as exc:
             seconds = _flood_seconds(exc)
             if seconds:
                 flood_waits += 1
-                seconds = min(seconds, MAX_FLOOD_WAIT)
-                wait_total += seconds
-                logger.warning(
-                    f"Flood wait of {seconds}s while joining group {index}/{total} - waiting."
-                )
-                for s_wait in range(seconds, 0, -1):
-                    if progress_msg is not None and (s_wait % 2 == 0 or s_wait <= 5):
-                        try:
-                            await progress_msg.edit(
-                                f"<blockquote><b>» ⏳ Telegram Flood Limit Hit</b>\n\n"
-                                f"• <b>✅ Joined So Far :</b> <b>{joined}</b>\n"
-                                f"• <b>⏳ Remaining Groups :</b> <b>{remaining}</b>\n"
-                                f"• <b>⏱️ Waiting Timer :</b> <code>{s_wait}s</code>\n\n"
-                                f"💡 <i>Process will resume automatically once timer reaches 0.</i></blockquote>",
-                                parse_mode="html"
-                            )
-                        except Exception:
-                            pass
-                    await asyncio.sleep(1)
-
-                try:
-                    ok, retry_reason = await join_channel_detailed(client, link)
-                    if ok:
-                        joined += 1
-                    else:
-                        failed += 1
-                        failure_reasons.append(f"{link}: {retry_reason}")
-                except Exception as retry_exc:
-                    logger.warning(f"Could not join {link} after the flood wait: {retry_exc}")
+                if seconds > MAX_FLOOD_WAIT:
+                    logger.warning(
+                        f"Flood wait of {seconds}s exceeds max wait ({MAX_FLOOD_WAIT}s) for {link} - skipping."
+                    )
                     failed += 1
-                    failure_reasons.append(f"{link}: {retry_exc}")
+                    failure_reasons.append(f"{link}: FloodWait {seconds}s (too long, skipped)")
+                else:
+                    wait_total += seconds
+                    logger.warning(
+                        f"Flood wait of {seconds}s while joining group {index}/{total} - waiting."
+                    )
+                    for s_wait in range(seconds, 0, -1):
+                        if progress_msg is not None and (s_wait % 5 == 0 or s_wait <= 3):
+                            try:
+                                await asyncio.wait_for(
+                                    progress_msg.edit(
+                                        f"<blockquote><b>» ⏳ Telegram Flood Limit Hit</b>\n\n"
+                                        f"• <b>✅ Joined So Far :</b> <b>{joined}</b>\n"
+                                        f"• <b>⏳ Remaining Groups :</b> <b>{remaining}</b>\n"
+                                        f"• <b>⏱️ Waiting Timer :</b> <code>{s_wait}s</code>\n\n"
+                                        f"💡 <i>Process will resume automatically once timer reaches 0.</i></blockquote>",
+                                        parse_mode="html"
+                                    ),
+                                    timeout=8.0,
+                                )
+                            except Exception:
+                                pass
+                        if progress_callback is not None and s_wait % 5 == 0:
+                            try:
+                                await progress_callback(index - 1, total, {
+                                    "joined": joined, "failed": failed, "remaining": remaining,
+                                    "flood_waits": flood_waits, "wait_total": wait_total,
+                                    "elapsed": int(time.time() - started),
+                                })
+                            except Exception:
+                                pass
+                        await asyncio.sleep(1)
+
+                    try:
+                        ok, retry_reason = await asyncio.wait_for(join_channel_detailed(client, link), timeout=join_timeout)
+                        if ok:
+                            joined += 1
+                        else:
+                            failed += 1
+                            failure_reasons.append(f"{link}: {retry_reason}")
+                    except asyncio.TimeoutError:
+                        failed += 1
+                        failure_reasons.append(f"{link}: Connection timed out after retry")
+                    except Exception as retry_exc:
+                        logger.warning(f"Could not join {link} after the flood wait: {retry_exc}")
+                        failed += 1
+                        failure_reasons.append(f"{link}: {retry_exc}")
             else:
                 logger.warning(f"Could not join {link}: {exc}")
                 failed += 1
@@ -98,15 +124,18 @@ async def join_many(client, links, progress_msg=None, delay: float = DEFAULT_DEL
         if progress_msg is not None and (now_t - last_edit >= 2.5 or index == total):
             last_edit = now_t
             try:
-                await progress_msg.edit(
-                    f"<blockquote><b>» ⏳ Joining Groups... ({index}/{total})</b>\n\n"
-                    f"• <b>✅ Joined :</b> <b>{joined}</b>\n"
-                    f"• <b>❌ Failed :</b> <b>{failed}</b>\n"
-                    f"• <b>⏳ Remaining :</b> <b>{total - index}</b>\n"
-                    f"• <b>⏱️ Elapsed :</b> <code>{elapsed}s</code>"
-                    + (f"\n• <b>⏸️ Flood Waits :</b> <b>{flood_waits}</b> (<code>{wait_total}s</code> waited)" if flood_waits else "")
-                    + "</blockquote>",
-                    parse_mode="html"
+                await asyncio.wait_for(
+                    progress_msg.edit(
+                        f"<blockquote><b>» ⏳ Joining Groups... ({index}/{total})</b>\n\n"
+                        f"• <b>✅ Joined :</b> <b>{joined}</b>\n"
+                        f"• <b>❌ Failed :</b> <b>{failed}</b>\n"
+                        f"• <b>⏳ Remaining :</b> <b>{total - index}</b>\n"
+                        f"• <b>⏱️ Elapsed :</b> <code>{elapsed}s</code>"
+                        + (f"\n• <b>⏸️ Flood Waits :</b> <b>{flood_waits}</b> (<code>{wait_total}s</code> waited)" if flood_waits else "")
+                        + "</blockquote>",
+                        parse_mode="html"
+                    ),
+                    timeout=8.0,
                 )
             except Exception:
                 pass

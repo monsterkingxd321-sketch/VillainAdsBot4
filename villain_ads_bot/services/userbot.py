@@ -955,8 +955,22 @@ async def join_channel_detailed(client: TelegramClient, ch: str) -> tuple:
     ch_clean = ch_clean.strip('\'"`()[]{}<> \t\n\r')
     if not ch_clean:
         return False, "Invalid link format"
-        
+
+    if not client:
+        return False, "Userbot client not connected"
+
+    prev_flood_thresh = getattr(client, "flood_sleep_threshold", 60)
     try:
+        # Disable Telethon's silent internal flood sleep so FloodWaitError is
+        # surfaced immediately to the caller/joiner instead of appearing hung.
+        try:
+            client.flood_sleep_threshold = 0
+        except Exception:
+            pass
+
+        if hasattr(client, "is_connected") and not client.is_connected():
+            await asyncio.wait_for(client.connect(), timeout=15.0)
+
         addlist_match = re.search(
             r'(?:(?:t\.me|telegram\.(?:me|dog|org))/addlist/|tg://addlist\?slug=)([a-zA-Z0-9_-]+)',
             ch_clean,
@@ -971,7 +985,10 @@ async def join_channel_detailed(client: TelegramClient, ch: str) -> tuple:
             )
 
             slug = addlist_match.group(1).strip()
-            invite_res = await client(CheckChatlistInviteRequest(slug=slug))
+            invite_res = await asyncio.wait_for(
+                client(CheckChatlistInviteRequest(slug=slug)),
+                timeout=20.0,
+            )
 
             if isinstance(invite_res, ChatlistInviteAlready):
                 raw_peers = list(getattr(invite_res, "missing_peers", None) or [])
@@ -1007,7 +1024,10 @@ async def join_channel_detailed(client: TelegramClient, ch: str) -> tuple:
                 return False, "No joinable chats found in addlist"
 
             try:
-                await client(JoinChatlistInviteRequest(slug=slug, peers=input_peers))
+                await asyncio.wait_for(
+                    client(JoinChatlistInviteRequest(slug=slug, peers=input_peers)),
+                    timeout=25.0,
+                )
                 logger.info(f"Successfully joined addlist {slug} ({len(input_peers)} chats)")
                 return True, f"Joined addlist ({len(input_peers)} chats)"
             except Exception as e_addlist:
@@ -1019,7 +1039,7 @@ async def join_channel_detailed(client: TelegramClient, ch: str) -> tuple:
                     joined_cnt = 0
                     for ip in channel_peers:
                         try:
-                            await client(JoinChannelRequest(ip))
+                            await asyncio.wait_for(client(JoinChannelRequest(ip)), timeout=20.0)
                             joined_cnt += 1
                         except Exception as e_ch:
                             if _flood_wait_seconds(e_ch):
@@ -1036,7 +1056,7 @@ async def join_channel_detailed(client: TelegramClient, ch: str) -> tuple:
         if join_hash_match:
             hash_val = join_hash_match.group(1).strip()
             try:
-                await client(ImportChatInviteRequest(hash_val))
+                await asyncio.wait_for(client(ImportChatInviteRequest(hash_val)), timeout=20.0)
             except Exception as e_invite:
                 err_inv = str(e_invite).lower()
                 if "already" in err_inv or "user_already_participant" in err_inv:
@@ -1052,7 +1072,7 @@ async def join_channel_detailed(client: TelegramClient, ch: str) -> tuple:
                 username = ch_clean.replace('@', '').strip()
                 
             try:
-                await client(JoinChannelRequest(username))
+                await asyncio.wait_for(client(JoinChannelRequest(username)), timeout=20.0)
             except Exception as e_join:
                 err_j = str(e_join).lower()
                 if "already" in err_j or "user_already_participant" in err_j:
@@ -1063,6 +1083,9 @@ async def join_channel_detailed(client: TelegramClient, ch: str) -> tuple:
             
         logger.info(f"Successfully joined channel/group: {ch_clean}")
         return True, "Joined successfully"
+    except asyncio.TimeoutError:
+        logger.warning(f"Timeout joining channel {ch_clean}")
+        return False, "Connection timed out"
     except Exception as e:
         if _flood_wait_seconds(e):
             raise
@@ -1083,6 +1106,11 @@ async def join_channel_detailed(client: TelegramClient, ch: str) -> tuple:
             return False, "Group reached maximum members limit"
         logger.warning(f"Failed to join channel {ch_clean}: {e}")
         return False, str(e)
+    finally:
+        try:
+            client.flood_sleep_threshold = prev_flood_thresh
+        except Exception:
+            pass
 
 
 async def join_channel_single(client: TelegramClient, ch: str) -> bool:
