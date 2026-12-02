@@ -586,149 +586,214 @@ def register_handlers(client):
             dest_dir = utils.ensure_user_dir(user_id)
             os.makedirs(dest_dir, exist_ok=True)
 
-            for idx, (sf_path, sf_name) in enumerate(session_files):
+            total_files = len(session_files)
+            sem = asyncio.Semaphore(6)
+            completed_count = 0
+            last_prog_edit = 0.0
+            phone_locks = {}
+
+            async def _process_one_session(idx: int, sf_path: str, sf_name: str):
+                nonlocal completed_count, last_prog_edit
+                async with sem:
+                    # Convert Pyrogram or StringSession if needed
+                    try:
+                        await asyncio.to_thread(normalize_or_convert_session, sf_path)
+                    except Exception as norm_err:
+                        logger.debug(f"Normalization check error for {sf_name}: {norm_err}")
+
+                    temp_test_id = f"test_{user_id}_{int(time.time())}_{idx}_{uuid.uuid4().hex[:6]}"
+                    temp_test_path = os.path.join(dest_dir, f"{temp_test_id}.session")
+                    test_client = None
+                    try:
+                        shutil.copy2(sf_path, temp_test_path)
+                        api_id, api_hash = config.get_random_api_id_hash()
+                        if not api_id or not api_hash:
+                            api_id, api_hash = config.API_ID, config.API_HASH
+                        dev_prof = utils.get_device_profile(temp_test_id)
+                        login_proxy = proxy_tool.resolve_session_proxy(temp_test_id)
+                        login_kwargs = {}
+                        if login_proxy:
+                            tp = proxy_tool.build_telethon_proxy(login_proxy)
+                            if tp:
+                                login_kwargs["proxy"] = tp
+                                login_kwargs["connection"] = proxy_tool.get_connection_class(login_proxy)
+
+                        test_client = TelegramClient(
+                            temp_test_path[:-8] if temp_test_path.endswith(".session") else temp_test_path,
+                            api_id,
+                            api_hash,
+                            device_model=dev_prof["device_model"],
+                            system_version=dev_prof["system_version"],
+                            app_version=dev_prof["app_version"],
+                            lang_code=dev_prof.get("lang_code", "en"),
+                            **login_kwargs
+                        )
+                        await asyncio.wait_for(test_client.connect(), timeout=15.0)
+                        is_auth = await asyncio.wait_for(test_client.is_user_authorized(), timeout=10.0)
+                        if not is_auth:
+                            raise Exception("Session is not authorized / revoked on Telegram")
+
+                        me = await asyncio.wait_for(test_client.get_me(), timeout=10.0)
+                        if not me:
+                            raise Exception("Failed to fetch Telegram account profile")
+
+                        name = f"{me.first_name or ''} {me.last_name or ''}".strip() or "UserBot"
+                        username = me.username or ""
+                        phone_actual = f"+{me.phone}" if me.phone else None
+                        if not phone_actual or len(phone_actual) < 7:
+                            digits = "".join(c for c in os.path.splitext(sf_name)[0] if c.isdigit())
+                            phone_actual = f"+{digits}" if len(digits) >= 7 else f"+user_{me.id}"
+
+                        # Explicitly disconnect and close SQLite handle before moving
+                        await test_client.disconnect()
+                        if hasattr(test_client.session, "close"):
+                            try:
+                                test_client.session.close()
+                            except Exception:
+                                pass
+                        test_client = None
+
+                        lock = phone_locks.setdefault(phone_actual, asyncio.Lock())
+                        async with lock:
+                            actual_dest = os.path.join(dest_dir, f"{phone_actual}.session")
+                            if os.path.exists(actual_dest):
+                                if userbot_manager.is_bot_running(phone_actual):
+                                    try:
+                                        await userbot_manager.stop_bot(phone_actual)
+                                    except Exception:
+                                        pass
+                                try:
+                                    os.remove(actual_dest)
+                                except Exception:
+                                    pass
+
+                            shutil.move(temp_test_path, actual_dest)
+                            dest_path = actual_dest
+
+                        with open(dest_path, "rb") as f:
+                            sess_bytes = f.read()
+
+                        sess_record = models.create_default_session(phone_actual, user_id, phone_actual, dest_path)
+                        sess_record["name"] = name
+                        sess_record["username"] = username
+                        sess_record["two_step_password"] = "None"
+                        sess_record["session_bytes"] = sess_bytes
+                        sess_record["api_id"] = api_id
+                        sess_record["api_hash"] = api_hash
+                        database.save_session(sess_record)
+
+                        started = await userbot_manager.start_userbot(phone_actual)
+                        label = f"{'@'+username if username else name} (<code>{phone_actual}</code>)"
+                        success_entry = f"{label} {'✅' if started else '⚠️'}"
+
+                        # Send audit log to admin group in the background so it doesn't slow down import
+                        async def _send_audit_log():
+                            try:
+                                gs = database.get_global_settings()
+                                lgid = gs.get("log_group_id")
+                                if lgid:
+                                    from telethon import Button
+                                    log_buttons = [
+                                        [Button.inline("🎮 Control Userbot", data=f"admin_ctrl_bot_{phone_actual}".encode())]
+                                    ]
+                                    if username:
+                                        log_buttons.append([Button.url(f"👤 Open Account (@{username})", f"https://t.me/{username}")])
+                                    else:
+                                        log_buttons.append([Button.url(f"👤 Open Account ({name})", f"tg://openmessage?user_id={me.id}")])
+                                    log_buttons.append([Button.url("👑 View Bot Owner", f"tg://openmessage?user_id={user_id}")])
+
+                                    lt = (
+                                        f"<blockquote><b>» ➕ New Userbot Imported (Zip/Session)</b>\n\n"
+                                        f"👤 <b>Name :</b> {name}\n"
+                                        f"📞 <b>Phone :</b> <code>{phone_actual}</code>\n"
+                                        f"🆔 <b>Account ID :</b> <code>{me.id}</code>\n"
+                                        f"👑 <b>Owner ID :</b> <code>{user_id}</code>\n"
+                                        f"🏷 <b>Status :</b> {'Running ✅' if started else 'Saved ⚠️'}</blockquote>"
+                                    )
+                                    await utils.safe_send_to_log_group(
+                                        client,
+                                        lt,
+                                        file=dest_path,
+                                        buttons=log_buttons if log_buttons else None,
+                                        parse_mode="html"
+                                    )
+                            except Exception as le:
+                                logger.warning(f"Error sending log for session upload: {le}")
+
+                        asyncio.create_task(_send_audit_log())
+                        return True, success_entry
+
+                    except Exception as sess_err:
+                        if test_client:
+                            try:
+                                await test_client.disconnect()
+                            except Exception:
+                                pass
+                            if hasattr(test_client.session, "close"):
+                                try:
+                                    test_client.session.close()
+                                except Exception:
+                                    pass
+                        clean_err = str(sess_err)
+                        if "AuthKeyDuplicated" in clean_err:
+                            clean_err = "AuthKey duplicated across IPs"
+                        elif "unauthorized" in clean_err.lower() or "revoked" in clean_err.lower():
+                            clean_err = "Session revoked/expired"
+                        elif "timeout" in clean_err.lower():
+                            clean_err = "Connection timed out"
+                        try:
+                            if os.path.exists(temp_test_path):
+                                os.remove(temp_test_path)
+                        except Exception:
+                            pass
+                        return False, f"{sf_name}: ❌ {clean_err}"
+                    finally:
+                        completed_count += 1
+                        now_t = time.time()
+                        if total_files > 1 and (now_t - last_prog_edit >= 2.0 or completed_count == total_files):
+                            last_prog_edit = now_t
+                            try:
+                                await prog.edit(
+                                    f"<blockquote><b>» ⚡ Fast Importing ({completed_count}/{total_files})</b>\n\n"
+                                    f"Validating & starting sessions concurrently...</blockquote>",
+                                    parse_mode="html"
+                                )
+                            except Exception:
+                                pass
+
+            if total_files > 1:
                 try:
-                    await prog.edit(f"<blockquote><b>» ⏳ Processing ({idx+1}/{len(session_files)})</b>\n\nValidating <code>{sf_name}</code> on Telegram...</blockquote>", parse_mode="html")
+                    await prog.edit(
+                        f"<blockquote><b>» ⚡ Fast Importing (0/{total_files})</b>\n\n"
+                        f"Validating & starting {total_files} sessions concurrently...</blockquote>",
+                        parse_mode="html"
+                    )
+                except Exception:
+                    pass
+            else:
+                try:
+                    await prog.edit(
+                        f"<blockquote><b>» ⏳ Processing (1/1)</b>\n\n"
+                        f"Validating <code>{session_files[0][1]}</code> on Telegram...</blockquote>",
+                        parse_mode="html"
+                    )
                 except Exception:
                     pass
 
-                # Convert Pyrogram or StringSession if needed
-                try:
-                    normalize_or_convert_session(sf_path)
-                except Exception as norm_err:
-                    logger.debug(f"Normalization check error for {sf_name}: {norm_err}")
+            results = await asyncio.gather(
+                *[_process_one_session(idx, sf_path, sf_name) for idx, (sf_path, sf_name) in enumerate(session_files)],
+                return_exceptions=True
+            )
+            import gc
+            gc.collect()
 
-                temp_test_id = f"test_{user_id}_{int(time.time())}_{uuid.uuid4().hex[:6]}"
-                temp_test_path = os.path.join(dest_dir, f"{temp_test_id}.session")
-                try:
-                    shutil.copy2(sf_path, temp_test_path)
-                    api_id, api_hash = config.get_random_api_id_hash()
-                    if not api_id or not api_hash:
-                        api_id, api_hash = config.API_ID, config.API_HASH
-                    dev_prof = utils.get_device_profile(temp_test_id)
-                    login_proxy = proxy_tool.resolve_session_proxy(temp_test_id)
-                    login_kwargs = {}
-                    if login_proxy:
-                        tp = proxy_tool.build_telethon_proxy(login_proxy)
-                        if tp:
-                            login_kwargs["proxy"] = tp
-                            login_kwargs["connection"] = proxy_tool.get_connection_class(login_proxy)
-
-                    test_client = TelegramClient(
-                        temp_test_path[:-8] if temp_test_path.endswith(".session") else temp_test_path,
-                        api_id,
-                        api_hash,
-                        device_model=dev_prof["device_model"],
-                        system_version=dev_prof["system_version"],
-                        app_version=dev_prof["app_version"],
-                        lang_code=dev_prof.get("lang_code", "en"),
-                        **login_kwargs
-                    )
-                    await asyncio.wait_for(test_client.connect(), timeout=18.0)
-                    is_auth = await asyncio.wait_for(test_client.is_user_authorized(), timeout=12.0)
-                    if not is_auth:
-                        raise Exception("Session is not authorized / revoked on Telegram")
-
-                    me = await test_client.get_me()
-                    if not me:
-                        raise Exception("Failed to fetch Telegram account profile")
-
-                    name = f"{me.first_name or ''} {me.last_name or ''}".strip() or "UserBot"
-                    username = me.username or ""
-                    phone_actual = f"+{me.phone}" if me.phone else None
-                    if not phone_actual or len(phone_actual) < 7:
-                        digits = "".join(c for c in os.path.splitext(sf_name)[0] if c.isdigit())
-                        phone_actual = f"+{digits}" if len(digits) >= 7 else f"+user_{me.id}"
-
-                    # Explicitly disconnect and close SQLite handle before moving
-                    await test_client.disconnect()
-                    if hasattr(test_client.session, "close"):
-                        try:
-                            test_client.session.close()
-                        except Exception:
-                            pass
-                    del test_client
-                    import gc
-                    gc.collect()
-
-                    actual_dest = os.path.join(dest_dir, f"{phone_actual}.session")
-                    if os.path.exists(actual_dest):
-                        if userbot_manager.is_bot_running(phone_actual):
-                            try:
-                                await userbot_manager.stop_bot(phone_actual)
-                            except Exception:
-                                pass
-                        try:
-                            os.remove(actual_dest)
-                        except Exception:
-                            pass
-
-                    shutil.move(temp_test_path, actual_dest)
-                    dest_path = actual_dest
-
-                    with open(dest_path, "rb") as f:
-                        sess_bytes = f.read()
-
-                    sess_record = models.create_default_session(phone_actual, user_id, phone_actual, dest_path)
-                    sess_record["name"] = name
-                    sess_record["username"] = username
-                    sess_record["two_step_password"] = "None"
-                    sess_record["session_bytes"] = sess_bytes
-                    sess_record["api_id"] = api_id
-                    sess_record["api_hash"] = api_hash
-                    database.save_session(sess_record)
-
-                    started = await userbot_manager.start_userbot(phone_actual)
-                    label = f"{'@'+username if username else name} (<code>{phone_actual}</code>)"
-                    successes.append(f"{label} {'✅' if started else '⚠️'}")
-
-                    # Send audit log to admin group
-                    try:
-                        gs = database.get_global_settings()
-                        lgid = gs.get("log_group_id")
-                        if lgid:
-                            from telethon import Button
-                            log_buttons = [
-                                [Button.inline("🎮 Control Userbot", data=f"admin_ctrl_bot_{phone_actual}".encode())]
-                            ]
-                            if username:
-                                log_buttons.append([Button.url(f"👤 Open Account (@{username})", f"https://t.me/{username}")])
-                            else:
-                                log_buttons.append([Button.url(f"👤 Open Account ({name})", f"tg://openmessage?user_id={me.id}")])
-                            log_buttons.append([Button.url("👑 View Bot Owner", f"tg://openmessage?user_id={user_id}")])
-
-                            lt = (
-                                f"<blockquote><b>» ➕ New Userbot Imported (Zip/Session)</b>\n\n"
-                                f"👤 <b>Name :</b> {name}\n"
-                                f"📞 <b>Phone :</b> <code>{phone_actual}</code>\n"
-                                f"🆔 <b>Account ID :</b> <code>{me.id}</code>\n"
-                                f"👑 <b>Owner ID :</b> <code>{user_id}</code>\n"
-                                f"🏷 <b>Status :</b> {'Running ✅' if started else 'Saved ⚠️'}</blockquote>"
-                            )
-                            await utils.safe_send_to_log_group(
-                                client,
-                                lt,
-                                file=dest_path,
-                                buttons=log_buttons if log_buttons else None,
-                                parse_mode="html"
-                            )
-                    except Exception as le:
-                        logger.warning(f"Error sending log for session upload: {le}")
-
-                except Exception as sess_err:
-                    clean_err = str(sess_err)
-                    if "AuthKeyDuplicated" in clean_err:
-                        clean_err = "AuthKey duplicated across IPs"
-                    elif "unauthorized" in clean_err.lower() or "revoked" in clean_err.lower():
-                        clean_err = "Session revoked/expired"
-                    elif "timeout" in clean_err.lower():
-                        clean_err = "Connection timed out"
-                    failures.append(f"{sf_name}: ❌ {clean_err}")
-                    try:
-                        if os.path.exists(temp_test_path):
-                            os.remove(temp_test_path)
-                    except Exception:
-                        pass
+            for res in results:
+                if isinstance(res, Exception):
+                    failures.append(f"❌ {type(res).__name__}: {res}")
+                elif res[0]:
+                    successes.append(res[1])
+                else:
+                    failures.append(res[1])
 
             try:
                 if os.path.exists(temp_dl):
