@@ -14,7 +14,7 @@ import time
 logger = logging.getLogger(__name__)
 
 # Default pause between two join requests (safe delay to prevent Telegram flood limits)
-DEFAULT_DELAY = 4.0
+DEFAULT_DELAY = 1.5
 # Maximum time we are willing to wait for a single flood wait
 MAX_FLOOD_WAIT = 900
 
@@ -42,6 +42,7 @@ async def join_many(client, links, progress_msg=None, delay: float = DEFAULT_DEL
     wait_total = 0
     failure_reasons = []
     started = time.time()
+    last_edit = 0.0
 
     for index, link in enumerate(links, 1):
         remaining = total - index + 1
@@ -93,7 +94,9 @@ async def join_many(client, links, progress_msg=None, delay: float = DEFAULT_DEL
                 failure_reasons.append(f"{link}: {exc}")
 
         elapsed = int(time.time() - started)
-        if progress_msg is not None:
+        now_t = time.time()
+        if progress_msg is not None and (now_t - last_edit >= 2.5 or index == total):
+            last_edit = now_t
             try:
                 await progress_msg.edit(
                     f"<blockquote><b>» ⏳ Joining Groups... ({index}/{total})</b>\n\n"
@@ -111,29 +114,15 @@ async def join_many(client, links, progress_msg=None, delay: float = DEFAULT_DEL
         if progress_callback is not None:
             try:
                 await progress_callback(index, total, {
-                    "joined": joined, "failed": failed, "remaining": remaining,
+                    "joined": joined, "failed": failed, "remaining": total - index,
                     "flood_waits": flood_waits, "wait_total": wait_total,
                     "elapsed": elapsed,
                 })
             except Exception:
                 pass
 
-        if index < total:
-            wait_delay = int(delay) if delay > 1 else 1
-            for s_delay in range(wait_delay, 0, -1):
-                if progress_msg is not None:
-                    try:
-                        await progress_msg.edit(
-                            f"<blockquote><b>» ⏳ Joining Groups... ({index}/{total})</b>\n\n"
-                            f"• <b>✅ Joined :</b> <b>{joined}</b>\n"
-                            f"• <b>❌ Failed :</b> <b>{failed}</b>\n"
-                            f"• <b>⏳ Remaining :</b> <b>{total - index}</b>\n"
-                            f"• <b>⏱️ Next Join In :</b> <code>{s_delay}s</code> (Anti-Flood Guard)</blockquote>",
-                            parse_mode="html"
-                        )
-                    except Exception:
-                        pass
-                await asyncio.sleep(1)
+        if index < total and delay > 0:
+            await asyncio.sleep(delay)
 
     total_time = int(time.time() - started)
     return {
@@ -170,8 +159,12 @@ def format_result(result: dict, title: str = "Group Joining") -> str:
     reasons = result.get("failure_reasons") or result.get("failed_reasons")
     if reasons:
         lines.append("⚠️ <b>Failure Details :</b>")
-        for r, cnt in reasons.items():
-            lines.append(f"• {r}: <code>{cnt}</code>")
+        if isinstance(reasons, dict):
+            for r, cnt in list(reasons.items())[:10]:
+                lines.append(f"• {r}: <code>{cnt}</code>")
+        elif isinstance(reasons, (list, tuple)):
+            for r in list(reasons)[:10]:
+                lines.append(f"• {r}")
 
     summary = "\n".join(lines)
     if remaining:

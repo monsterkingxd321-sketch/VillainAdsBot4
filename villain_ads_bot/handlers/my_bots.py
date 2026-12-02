@@ -2,6 +2,7 @@ from villain_ads_bot.core.fast_download import fast_download_media
 import logging
 import asyncio
 import os
+import time
 import re
 import random
 from typing import Optional, Set
@@ -1153,8 +1154,8 @@ def register_handlers(client):
     async def all_slots_grp_join_opts_callback(event):
         text = (
             "<blockquote><b>» 🔗 Group Joining Options (All Slots)</b>\n\n"
-            "• <b>Single Group Link :</b> All userbots will join one target group or channel.\n"
-            "• <b>Multiple Group Links :</b> All userbots join a list of groups sequentially with anti-flood delay and live countdown timer.\n\n"
+            "• <b>Single Group Link :</b> All userbots will join one target group, channel, or addlist.\n"
+            "• <b>Multiple Group Links :</b> All userbots join your group/addlist links concurrently in parallel with automatic FloodWait guard.\n\n"
             "<i>Choose an option below:</i></blockquote>"
         )
         buttons = [
@@ -1751,34 +1752,50 @@ def register_handlers(client):
 
     @client.on(events.CallbackQuery(pattern="^all_slots_restart$"))
     async def all_slots_restart_callback(event):
+        try:
+            await event.answer("⚡ Restarting userbots...")
+        except Exception:
+            pass
         user_id = _admin_impersonation.get(event.sender_id, event.sender_id)
         sessions = get_effective_sessions(event.sender_id)
         if not sessions:
             await event.answer("⚠️ No slots found.", alert=True)
             return
             
-        progress_msg = await event.reply("⏳ <b>Restarting userbots sequentially to optimize memory...</b>")
+        progress_msg = await event.reply(f"⚡ <b>Restarting {len(sessions)} userbot(s)...</b>")
         
-        restarted = 0
-        limit_reached = False
         from villain_ads_bot import config
         max_running = getattr(config, "MAX_RUNNING_USERBOTS", 99999)
 
-        for s in sessions:
+        # 1. Stop all running userbots concurrently
+        async def _stop_one(s):
             phone = s["phone"]
-            await userbot_manager.stop_userbot(phone)
-            await asyncio.sleep(0.5) # Let the slot free up
-            
-            if not userbot_manager.can_start_more_bots():
-                limit_reached = True
-                continue # We continue stopping the rest, but won't restart them
+            if userbot_manager.is_bot_running(phone):
+                await userbot_manager.stop_userbot(phone)
 
-            success = await userbot_manager.start_userbot(phone)
-            if success:
-                restarted += 1
-            await asyncio.sleep(0.5)
+        await asyncio.gather(*[_stop_one(s) for s in sessions], return_exceptions=True)
+
+        # 2. Start userbots concurrently
+        sem = asyncio.Semaphore(6)
+        restarted = 0
+        limit_reached = False
+
+        async def _start_one(s):
+            nonlocal restarted, limit_reached
+            phone = s["phone"]
+            async with sem:
+                if not userbot_manager.can_start_more_bots():
+                    limit_reached = True
+                    return
+                if await userbot_manager.start_userbot(phone):
+                    restarted += 1
+
+        await asyncio.gather(*[_start_one(s) for s in sessions], return_exceptions=True)
             
-        await progress_msg.delete()
+        try:
+            await progress_msg.delete()
+        except Exception:
+            pass
         
         if limit_reached:
             flash = f"🔄 <b>Restarted {restarted} userbots!</b>\n⚠️ *Some bots stopped but couldn't restart as the server limit of {max_running} active bots was reached.*"
@@ -1990,29 +2007,40 @@ def register_handlers(client):
 
     @client.on(events.CallbackQuery(pattern="^all_slots_start$"))
     async def all_slots_start_callback(event):
+        try:
+            await event.answer("⚡ Starting userbots...")
+        except Exception:
+            pass
         user_id = _admin_impersonation.get(event.sender_id, event.sender_id)
         sessions = get_effective_sessions(event.sender_id)
         if not sessions:
             await event.answer("⚠️ No slots found.", alert=True)
             return
             
-        progress_msg = await event.reply("⏳ <b>Starting userbots sequentially to optimize memory...</b>")
+        stopped_sessions = [s for s in sessions if not userbot_manager.is_bot_running(s["phone"])]
+        if not stopped_sessions:
+            await show_all_slots_dashboard(event, user_id, flash_message="🟢 <b>All userbots are already running!</b>", fetch_all=is_system_all_mode(event.sender_id))
+            return
+
+        progress_msg = await event.reply(f"⚡ <b>Starting {len(stopped_sessions)} userbot(s)...</b>")
         
         started = 0
         limit_reached = False
         from villain_ads_bot import config
         max_running = getattr(config, "MAX_RUNNING_USERBOTS", 99999)
+        sem = asyncio.Semaphore(6)
 
-        for s in sessions:
+        async def _start_one(s):
+            nonlocal started, limit_reached
             phone = s["phone"]
-            if not userbot_manager.is_bot_running(phone):
+            async with sem:
                 if not userbot_manager.can_start_more_bots():
                     limit_reached = True
-                    break
-                success = await userbot_manager.start_userbot(phone)
-                if success:
+                    return
+                if await userbot_manager.start_userbot(phone):
                     started += 1
-                await asyncio.sleep(0.5)
+
+        await asyncio.gather(*[_start_one(s) for s in stopped_sessions], return_exceptions=True)
                 
         try:
             await progress_msg.delete()
@@ -2028,13 +2056,17 @@ def register_handlers(client):
 
     @client.on(events.CallbackQuery(pattern="^all_slots_stop$"))
     async def all_slots_stop_callback(event):
+        try:
+            await event.answer("⚡ Stopping userbots...")
+        except Exception:
+            pass
         user_id = _admin_impersonation.get(event.sender_id, event.sender_id)
         sessions = get_effective_sessions(event.sender_id)
         if not sessions:
             await event.answer("⚠️ No slots found.", alert=True)
             return
             
-        progress_msg = await event.reply("⏳ <b>Stopping all userbots concurrently...</b>")
+        progress_msg = await event.reply("⚡ <b>Stopping all userbots...</b>")
         
         async def _stop_one(s):
             phone = s["phone"]
@@ -2517,7 +2549,7 @@ def register_handlers(client):
             f"• <b>Description :</b> Send All Your Group / Channel Links Separated By Commas (<code>,</code>) Or Newlines.\n"
             f"• <b>Format Example :</b>\n"
             f"<code>https://t.me/groupone, https://t.me/+AbCdEfGh, @groupthree</code>\n\n"
-            f"⚡ <i>The Userbot Will Automatically Join All Provided Groups/Channels Sequentially With Safe Delay!</i></blockquote>"
+            f"⚡ <i>The Userbot Will Automatically Join All Provided Groups/Channels/Addlists With Anti-Flood Guard!</i></blockquote>"
         )
         buttons = [[utils.styled_button("🔙 Cancel", f"vc_menu_{phone}", style="primary")]]
         try:
@@ -2573,7 +2605,7 @@ def register_handlers(client):
             f"• <b>Description :</b> Send All Group/Channel Links Separated By Commas (<code>,</code>) Or Newlines.\n"
             f"• <b>Format Example :</b>\n"
             f"<code>https://t.me/groupone, https://t.me/+AbCdEfGh, @groupthree</code>\n\n"
-            f"⚡ <i>All Userbots Will Join Every Group Sequentially With Anti-Flood Delay!</i></blockquote>"
+            f"⚡ <i>All Userbots Will Join Every Group/Addlist Concurrently In Parallel With Anti-Flood Guard!</i></blockquote>"
         )
         buttons = [[utils.styled_button("🔙 Cancel", "all_slots_vc_menu", style="primary")]]
         try:
@@ -2917,12 +2949,16 @@ def register_handlers(client):
 
     @client.on(events.CallbackQuery(pattern=r"^restart_bot_(.+)$"))
     async def restart_bot_callback(event):
+        try:
+            await event.answer("⚡ Restarting userbot...")
+        except Exception:
+            pass
         phone = event.pattern_match.group(1)
         user_id = _admin_impersonation.get(event.sender_id, event.sender_id)
         
         # Stop
         await userbot_manager.stop_userbot(phone)
-        await asyncio.sleep(1.0)
+        await asyncio.sleep(0.2)
         
         # Start
         success = await userbot_manager.start_userbot(phone)
@@ -4184,13 +4220,17 @@ def register_handlers(client):
                 await event.reply("<blockquote><b>» ❌ No Userbot Sessions Found.</b></blockquote>", parse_mode="html")
                 return
                 
-            # Auto-start stopped bots if needed
-            for s in sessions:
-                if not userbot_manager.is_bot_running(s["phone"]):
-                    try:
-                        await userbot_manager.start_userbot(s["phone"], user_id)
-                    except Exception as start_err:
-                        logger.warning(f"Could not auto-start {s['phone']}: {start_err}")
+            # Auto-start stopped bots concurrently
+            stopped_sessions = [s for s in sessions if not userbot_manager.is_bot_running(s["phone"])]
+            if stopped_sessions:
+                start_sem = asyncio.Semaphore(6)
+                async def _auto_start_one(s):
+                    async with start_sem:
+                        try:
+                            await userbot_manager.start_userbot(s["phone"], user_id)
+                        except Exception as start_err:
+                            logger.warning(f"Could not auto-start {s['phone']}: {start_err}")
+                await asyncio.gather(*[_auto_start_one(s) for s in stopped_sessions], return_exceptions=True)
                         
             running_phones = [s["phone"] for s in sessions if userbot_manager.is_bot_running(s["phone"])]
             if not running_phones:
@@ -4198,51 +4238,94 @@ def register_handlers(client):
                 return
                 
             progress_msg = await event.reply(
-                f"<blockquote><b>⏳ Joining {len(links)} Group(s) Across {len(running_phones)} Userbot(s)...</b></blockquote>",
+                f"<blockquote><b>⚡ Joining {len(links)} Group(s) Across {len(running_phones)} Userbot(s) Concurrently...</b></blockquote>",
                 parse_mode="html"
             )
             
+            per_bot_state = {}
+            last_prog_edit = 0.0
+
+            async def _maybe_update_progress(force: bool = False):
+                nonlocal last_prog_edit
+                now_t = time.time()
+                if not force and (now_t - last_prog_edit < 2.5):
+                    return
+                last_prog_edit = now_t
+                agg_joined = sum(st.get("joined", 0) for st in per_bot_state.values())
+                agg_failed = sum(st.get("failed", 0) for st in per_bot_state.values())
+                agg_flood = sum(st.get("flood_waits", 0) for st in per_bot_state.values())
+                agg_wait = sum(st.get("wait_total", 0) for st in per_bot_state.values())
+                total_ops = len(links) * len(running_phones)
+                agg_rem = max(0, total_ops - agg_joined - agg_failed)
+                done_bots = sum(1 for st in per_bot_state.values() if st.get("done"))
+                try:
+                    await progress_msg.edit(
+                        f"<blockquote><b>⚡ Parallel Group Joining...</b> <code>({done_bots}/{len(running_phones)} bots done)</code>\n\n"
+                        f"✅ <b>Joined :</b> <b>{agg_joined}</b> / <b>{total_ops}</b>\n"
+                        f"❌ <b>Failed :</b> <b>{agg_failed}</b>\n"
+                        f"⏳ <b>Remaining :</b> <b>{agg_rem}</b>"
+                        + (f"\n⏸️ <b>Flood waits :</b> <b>{agg_flood}</b> (<code>{agg_wait}s</code> waited)" if agg_flood else "")
+                        + "</blockquote>",
+                        parse_mode="html"
+                    )
+                except Exception:
+                    pass
+
+            async def _join_one_bot(phone_num):
+                bot_obj = userbot_manager.find_running_bot(phone_num)
+                if not bot_obj:
+                    return None
+                per_bot_state[phone_num] = {"joined": 0, "failed": 0, "flood_waits": 0, "wait_total": 0, "done": False}
+
+                async def _on_progress(done, total, st):
+                    per_bot_state[phone_num] = {
+                        "joined": st.get("joined", 0),
+                        "failed": st.get("failed", 0),
+                        "flood_waits": st.get("flood_waits", 0),
+                        "wait_total": st.get("wait_total", 0),
+                        "done": done >= total,
+                    }
+                    await _maybe_update_progress()
+
+                res = await joiner.join_many(
+                    bot_obj.client, links,
+                    progress_msg=None,
+                    progress_callback=_on_progress,
+                )
+                per_bot_state[phone_num]["done"] = True
+                bot_obj.groups_cache_time = 0
+                return res
+
+            bot_results = await asyncio.gather(
+                *[_join_one_bot(p) for p in running_phones],
+                return_exceptions=True
+            )
+
             total_joins_success = 0
             total_joins_failed = 0
             total_flood_waits = 0
             total_wait_time = 0
             all_failure_reasons = {}
-            
-            for p_idx, phone_num in enumerate(running_phones, 1):
-                bot_obj = userbot_manager.find_running_bot(phone_num)
-                if not bot_obj:
-                    continue
-                # Each userbot joins the groups on its own. Flood limits are
-                # respected per account and the remaining groups are joined
-                # automatically after the wait.
-                async def _on_progress(done, total, state, _phone=phone_num):
-                    try:
-                        await progress_msg.edit(
-                            f"<blockquote><b>⏳ Joining Groups...</b> <code>({p_idx}/{len(running_phones)} bots)</code>\n\n"
-                            f"🤖 <b>Account :</b> <code>{_phone}</code>\n"
-                            f"✅ <b>Joined :</b> <b>{total_joins_success}</b>\n"
-                            f"❌ <b>Failed :</b> <b>{total_joins_failed}</b>\n"
-                            f"⏳ <b>Remaining :</b> <b>{state.get('remaining', 0)}</b>"
-                            + (f"\n⏸️ <b>Flood waits :</b> <b>{total_flood_waits}</b> (<code>{total_wait_time}s</code> waited)" if total_flood_waits else "")
-                            + "</blockquote>",
-                            parse_mode="html"
-                        )
-                    except Exception:
-                        pass
 
-                result = await joiner.join_many(
-                    bot_obj.client, links,
-                    progress_msg=progress_msg,
-                    progress_callback=_on_progress,
-                )
-                total_joins_success += result.get("joined", 0)
-                total_joins_failed += result.get("failed", 0)
-                total_flood_waits += result.get("flood_waits", 0)
-                total_wait_time += result.get("wait_total", 0)
-                reasons = result.get("failure_reasons") or result.get("failed_reasons") or {}
-                for r, cnt in reasons.items():
-                    all_failure_reasons[r] = all_failure_reasons.get(r, 0) + cnt
-                bot_obj.groups_cache_time = 0
+            for res in bot_results:
+                if not res or isinstance(res, Exception):
+                    if isinstance(res, Exception):
+                        r_key = type(res).__name__
+                        all_failure_reasons[r_key] = all_failure_reasons.get(r_key, 0) + 1
+                        total_joins_failed += 1
+                    continue
+                total_joins_success += res.get("joined", 0)
+                total_joins_failed += res.get("failed", 0)
+                total_flood_waits += res.get("flood_waits", 0)
+                total_wait_time += res.get("wait_total", 0)
+                reasons = res.get("failure_reasons") or res.get("failed_reasons")
+                if isinstance(reasons, dict):
+                    for r, cnt in reasons.items():
+                        all_failure_reasons[r] = all_failure_reasons.get(r, 0) + cnt
+                elif isinstance(reasons, (list, tuple)):
+                    for r in reasons:
+                        r_key = str(r)
+                        all_failure_reasons[r_key] = all_failure_reasons.get(r_key, 0) + 1
                 
             try:
                 await progress_msg.delete()
@@ -4282,19 +4365,23 @@ def register_handlers(client):
             if not running_phones:
                 await event.reply("<blockquote><b>» ❌ No Running Userbots Found.</b></blockquote>", parse_mode="html")
                 return
-            progress_msg = await event.reply("⏳ <b>Leaving Group(s) Across All Userbots...</b>", parse_mode="html")
-            left_count = 0
-            for phone_num in running_phones:
+            progress_msg = await event.reply("⚡ <b>Leaving Group(s) Across All Userbots Concurrently...</b>", parse_mode="html")
+
+            async def _leave_one_bot(phone_num):
                 bot_obj = userbot_manager._running_bots.get(phone_num)
                 if not bot_obj:
-                    continue
+                    return 0
+                cnt = 0
                 for link in links:
                     try:
-                        ok = await leave_chat_single(bot_obj.client, link)
-                        if ok:
-                            left_count += 1
+                        if await leave_chat_single(bot_obj.client, link):
+                            cnt += 1
                     except Exception:
                         pass
+                return cnt
+
+            leave_results = await asyncio.gather(*[_leave_one_bot(p) for p in running_phones], return_exceptions=True)
+            left_count = sum(r for r in leave_results if isinstance(r, int))
             try:
                 await progress_msg.delete()
             except Exception:
