@@ -253,7 +253,7 @@ async def download_media(query: str, download_type: str = "audio") -> tuple:
                     continue
                 try:
                     import urllib.request
-                    urllib.request.urlretrieve(t_url, local_thumb_path)
+                    await asyncio.to_thread(urllib.request.urlretrieve, t_url, local_thumb_path)
                     if os.path.exists(local_thumb_path) and os.path.getsize(local_thumb_path) > 1000:
                         break
                 except Exception:

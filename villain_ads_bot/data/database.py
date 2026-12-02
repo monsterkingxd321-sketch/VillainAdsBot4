@@ -134,7 +134,7 @@ def get_user(user_id: int) -> Optional[Dict[str, Any]]:
     # Cache for 15 seconds (the comment used to say 5s while the code used
     # 300s - a user created by another process was invisible for 5 minutes)
     if user:
-        _user_cache[uid] = (now + 15.0, _copy_doc(user))
+        _user_cache[uid] = (now + 60.0, _copy_doc(user))
     else:
         # A missing user must not be cached for long, otherwise a freshly
         # created user stays invisible.
@@ -151,7 +151,7 @@ def save_user(user_data: Dict[str, Any]):
     snapshot = _copy_doc(user_data)
     
     # Update cache immediately for instant bot response
-    _user_cache[uid] = (time.time() + 15.0, _copy_doc(snapshot))
+    _user_cache[uid] = (time.time() + 60.0, _copy_doc(snapshot))
     
     # Enqueue on the single-worker FIFO writer so writes never block the event loop
     # and always land in exact chronological order.
@@ -201,7 +201,7 @@ def get_sessions(user_id: Optional[int] = None, include_bytes: bool = False) -> 
     results = list(_db.sessions.find(query, projection))
     # Deep copy: the nested settings/stats must not be shared with the cache,
     # otherwise a mutation is visible before it was ever saved.
-    _cached_get_sessions[cache_key] = (now + 15.0, [_copy_doc(r) for r in results])  # 15s cache
+    _cached_get_sessions[cache_key] = (now + 60.0, [_copy_doc(r) for r in results])  # 60s cache
     return [_copy_doc(r) for r in results]
 
 def get_session(session_id: str, include_bytes: bool = False) -> Optional[Dict[str, Any]]:
@@ -812,8 +812,8 @@ def get_force_channels() -> List[Dict[str, Any]]:
     global _cached_force_channels, _cached_channels_time
     now = time.time()
     
-    # Cache force subscribe channels list for 10 seconds
-    if _cached_force_channels is None or (now - _cached_channels_time > 10.0):
+    # Cache force subscribe channels list for 60 seconds
+    if _cached_force_channels is None or (now - _cached_channels_time > 60.0):
         _cached_force_channels = list(_db.force_channels.find({}))
         _cached_channels_time = now
         

@@ -585,10 +585,12 @@ def register_handlers(client):
         buttons = [[utils.styled_button("❌ Cancel Payment", "payment_cancel", style="danger")]]
         if qr_url:
             try:
-                # Download QR code image from the API
-                req = urllib.request.Request(qr_url, headers={'User-Agent': 'Mozilla/5.0'})
-                with urllib.request.urlopen(req) as response:
-                    qr_bytes = response.read()
+                # Download QR code image from the API without blocking the event loop
+                def _fetch_qr():
+                    req = urllib.request.Request(qr_url, headers={'User-Agent': 'Mozilla/5.0'})
+                    with urllib.request.urlopen(req, timeout=10) as response:
+                        return response.read()
+                qr_bytes = await asyncio.to_thread(_fetch_qr)
                 
                 # Write to temp file with .jpg extension to force photo upload
                 fd, temp_file_path = tempfile.mkstemp(suffix=".jpg")
