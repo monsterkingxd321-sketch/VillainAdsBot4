@@ -1806,6 +1806,9 @@ def register_handlers(client):
                 utils.styled_button("👥 Complete Profile Clone", "all_slots_clone_opt_complete", style="success")
             ],
             [
+                utils.styled_button("🖼️✏️ Clone Photo & Name", "all_slots_clone_opt_photo_name", style="primary")
+            ],
+            [
                 utils.styled_button("✏️ Clone Name Only", "all_slots_clone_opt_name", style="primary"),
                 utils.styled_button("📝 Clone Bio Only", "all_slots_clone_opt_bio", style="primary")
             ],
@@ -1852,7 +1855,7 @@ def register_handlers(client):
         )
         await show_all_slots_dashboard(event, user_id, flash_message=flash, fetch_all=is_system_all_mode(event.sender_id))
 
-    @client.on(events.CallbackQuery(pattern=r"^all_slots_clone_opt_(complete|name|bio|photo)$"))
+    @client.on(events.CallbackQuery(pattern=r"^all_slots_clone_opt_(complete|photo_name|name|bio|photo)$"))
     async def all_slots_clone_opt_callback(event):
         clone_type = event.pattern_match.group(1)
         user_id = event.sender_id
@@ -1864,6 +1867,7 @@ def register_handlers(client):
         
         type_display = {
             "complete": "Complete Profile",
+            "photo_name": "Photo & Name (No Bio)",
             "name": "Name Only",
             "bio": "Bio Only",
             "photo": "Photo Only"
@@ -1871,7 +1875,8 @@ def register_handlers(client):
         
         prompt_text = utils.format_html_message(
             f"<blockquote><b>» 👥 Bulk Clone Profile ({type_display})</b>\n\n"
-            f"• Enter The Username (e.g. <code>@username</code>), User ID (e.g. <code>8668706422</code> or <code>tg://openmessage?user_id=8668706422</code>), or <b>forward any message from the target user</b>:</blockquote>"
+            f"• <b>Single Target :</b> Enter one Username (e.g. <code>@username</code>), User ID (e.g. <code>8668706422</code>), or <b>forward any message from the target user</b>.\n"
+            f"• <b>Multiple Targets :</b> Enter comma-separated usernames/IDs (e.g. <code>@user1, @user2, @user3</code>) to clone different profiles across your running userbots!</blockquote>"
         )
         buttons = [[utils.styled_button("🔙 Cancel", "all_slots_clone_profile", style="danger")]]
         try:
@@ -2668,6 +2673,9 @@ def register_handlers(client):
                 utils.styled_button("👤 Complete Profile Clone", f"clone_opt_complete_{phone}", style="success")
             ],
             [
+                utils.styled_button("🖼️✏️ Clone Photo & Name", f"clone_opt_photo_name_{phone}", style="primary")
+            ],
+            [
                 utils.styled_button("✏️ Clone Name Only", f"clone_opt_name_{phone}", style="primary"),
                 utils.styled_button("📝 Clone Bio Only", f"clone_opt_bio_{phone}", style="primary")
             ],
@@ -2684,7 +2692,7 @@ def register_handlers(client):
         except Exception:
             await event.respond(text, buttons=buttons)
 
-    @client.on(events.CallbackQuery(pattern=r"^clone_opt_(complete|name|bio|photo)_(.+)$"))
+    @client.on(events.CallbackQuery(pattern=r"^clone_opt_(complete|photo_name|name|bio|photo)_(.+)$"))
     async def clone_opt_callback(event):
         clone_type = event.pattern_match.group(1)
         phone = event.pattern_match.group(2)
@@ -2702,6 +2710,7 @@ def register_handlers(client):
         
         type_display = {
             "complete": "Complete Profile",
+            "photo_name": "Photo & Name (No Bio)",
             "name": "Name Only",
             "bio": "Bio Only",
             "photo": "Photo Only"
@@ -3836,6 +3845,7 @@ def register_handlers(client):
                 "name": "Name",
                 "bio": "Bio",
                 "photo": "Photo",
+                "photo_name": "Photo & Name",
                 "complete": "Profile Details"
             }.get(clone_type, "Profile")
             sessions = get_effective_sessions(user_id)
@@ -3843,19 +3853,35 @@ def register_handlers(client):
             if not running_phones:
                 await event.reply("<blockquote><b>» ❌ No Userbots Are Currently Running. Please Start Your Userbots First.</b></blockquote>", parse_mode="html")
                 return
-                
-            progress_msg = await event.reply(f"<blockquote><b>» ⏳ Cloning {clone_label} On {len(running_phones)} Running Userbots...</b></blockquote>", parse_mode="html")
+
+            if target_entity:
+                targets = [target]
+            else:
+                targets = [t.strip() for t in target.split(",") if t.strip()]
+                if not targets:
+                    await event.reply("<blockquote><b>» ❌ Target Cannot Be Empty. Please Enter A Valid Username, User ID, Link, Or Forward A Message.</b></blockquote>", parse_mode="html")
+                    return
+
+            assigned_targets = [targets[idx % len(targets)] for idx in range(len(running_phones))]
+            multi_note = f" (Across {len(targets)} Targets)" if len(targets) > 1 else ""
+            progress_msg = await event.reply(
+                f"<blockquote><b>» ⏳ Cloning {clone_label} On {len(running_phones)} Running Userbots{multi_note}...</b></blockquote>",
+                parse_mode="html"
+            )
             
-            async def _clone_concurrent(phone_num):
+            async def _clone_concurrent(phone_num, assigned_target):
                 return await userbot_manager.clone_profile(
                     phone_num, 
-                    target, 
+                    assigned_target, 
                     clone_type=clone_type, 
                     fallback_client=client, 
-                    target_entity=target_entity
+                    target_entity=target_entity if len(targets) == 1 else None
                 )
                 
-            results = await asyncio.gather(*[_clone_concurrent(p) for p in running_phones], return_exceptions=True)
+            results = await asyncio.gather(
+                *[_clone_concurrent(p, t) for p, t in zip(running_phones, assigned_targets)],
+                return_exceptions=True
+            )
             try:
                 await progress_msg.delete()
             except Exception:
@@ -3863,16 +3889,17 @@ def register_handlers(client):
             
             success_count = 0
             fail_msgs = []
-            for res, phone_num in zip(results, running_phones):
+            for res, phone_num, assigned_target in zip(results, running_phones, assigned_targets):
+                target_tag = f" (<code>{assigned_target}</code>)" if len(targets) > 1 else ""
                 if isinstance(res, Exception):
-                    fail_msgs.append(f"📞 <code>{phone_num}</code>: {type(res).__name__}")
+                    fail_msgs.append(f"📞 <code>{phone_num}</code>{target_tag}: {type(res).__name__}")
                     continue
                 if res[0]:
                     success_count += 1
                 else:
-                    fail_msgs.append(f"📞 <code>{phone_num}</code>: {res[1]}")
+                    fail_msgs.append(f"📞 <code>{phone_num}</code>{target_tag}: {res[1]}")
                     
-            flash = f"<blockquote><b>» 👤 Profile Cloning Results</b>\n• Cloned Successfully On {success_count}/{len(running_phones)} Userbots!</blockquote>"
+            flash = f"<blockquote><b>» 👤 Profile Cloning Results ({clone_label})</b>\n• Cloned Successfully On {success_count}/{len(running_phones)} Userbots{multi_note}!</blockquote>"
             if fail_msgs:
                 flash += "\n\n<b>Errors :</b>\n" + "\n".join(fail_msgs[:15])
             await show_all_slots_dashboard(event, user_id, flash_message=flash, fetch_all=is_system_all_mode(user_id))
@@ -4522,6 +4549,7 @@ def register_handlers(client):
                 "name": "Name",
                 "bio": "Bio",
                 "photo": "Photo",
+                "photo_name": "Photo & Name",
                 "complete": "Profile Details"
             }.get(clone_type, "Profile")
             progress_msg = await event.reply(f"<blockquote><b>» ⏳ Cloning {clone_label}, Please Wait...</b></blockquote>", parse_mode="html")

@@ -636,7 +636,7 @@ async def clone_profile(session_id: str, target: Any, clone_type: str = "complet
             
         # 4. Download and clone target's profile photo(s) & video(s)
         media_cloned = 0
-        if clone_type in ("photo", "complete"):
+        if clone_type in ("photo", "photo_name", "complete"):
             os.makedirs(config.USER_DATA_DIR, exist_ok=True)
             
             # Select client capable of downloading profile media (user accounts required, bots get BOT_METHOD_INVALID)
@@ -817,7 +817,7 @@ async def clone_profile(session_id: str, target: Any, clone_type: str = "complet
             
         # 5. Update name and bio based on clone_type
         update_args = {}
-        if clone_type in ("name", "complete"):
+        if clone_type in ("name", "photo_name", "complete"):
             update_args["first_name"] = first_name
             update_args["last_name"] = last_name
         if clone_type in ("bio", "complete"):
@@ -830,7 +830,7 @@ async def clone_profile(session_id: str, target: Any, clone_type: str = "complet
         sess_data = database.get_session(session_id)
         if sess_data:
             sess_data["is_cloned"] = True
-            if clone_type in ("name", "complete"):
+            if clone_type in ("name", "photo_name", "complete"):
                 full_name = f"{first_name} {last_name}".strip() or first_name
                 sess_data["name"] = full_name
                 sess_data["cloned_name"] = full_name
@@ -864,10 +864,11 @@ async def clone_profile(session_id: str, target: Any, clone_type: str = "complet
             "name": "Name",
             "bio": "Bio",
             "photo": "Photo",
+            "photo_name": "Photo & Name",
             "complete": "Profile"
         }
         cloned_aspect = type_titles.get(clone_type, "Profile")
-        media_note = f" (📷 {media_cloned} items)" if clone_type in ("photo", "complete") and media_cloned > 0 else ""
+        media_note = f" (📷 {media_cloned} items)" if clone_type in ("photo", "photo_name", "complete") and media_cloned > 0 else ""
         return True, f"Successfully cloned {cloned_aspect} of {first_name} (@{user.username or 'None'}){media_note}!"
     except Exception as e:
         logger.error(f"Error cloning profile: {e}")
