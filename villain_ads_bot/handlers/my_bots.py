@@ -1776,7 +1776,7 @@ def register_handlers(client):
         await asyncio.gather(*[_stop_one(s) for s in sessions], return_exceptions=True)
 
         # 2. Start userbots concurrently
-        sem = asyncio.Semaphore(6)
+        sem = asyncio.Semaphore(10)
         restarted = 0
         limit_reached = False
 
@@ -2028,7 +2028,7 @@ def register_handlers(client):
         limit_reached = False
         from villain_ads_bot import config
         max_running = getattr(config, "MAX_RUNNING_USERBOTS", 99999)
-        sem = asyncio.Semaphore(6)
+        sem = asyncio.Semaphore(10)
 
         async def _start_one(s):
             nonlocal started, limit_reached
@@ -4079,7 +4079,6 @@ def register_handlers(client):
                         database.save_session(s)
                     flash = "<blockquote><b>» ✅ Run Timer Disabled For All Bots!</b></blockquote>"
                 else:
-                    import time
                     expiry_time = time.time() + seconds
                     sessions = get_effective_sessions(user_id)
                     for s in sessions:
@@ -4431,7 +4430,6 @@ def register_handlers(client):
                     database.save_session(sess)
                     flash = "<blockquote><b>» ✅ Run Timer Disabled!</b></blockquote>"
                 else:
-                    import time
                     expiry_time = time.time() + seconds
                     sess["run_expiry"] = expiry_time
                     database.save_session(sess)
