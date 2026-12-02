@@ -98,11 +98,6 @@ def db_init():
         except Exception as idx_err:
             logger.warning(f"Could not create unique index on force_channels.channel_id: {idx_err}")
             _db.force_channels.create_index("channel_id")
-
-        try:
-            _db.group_settings.create_index("chat_id", unique=True)
-        except Exception:
-            _db.group_settings.create_index("chat_id")
             
         logger.info("Database indexes checked/created successfully.")
         
@@ -933,68 +928,4 @@ def set_thumbnail_setting(chat_or_user_id: int, enabled: bool):
             )
     except Exception as e:
         logger.error(f"Error saving thumbnail setting: {e}")
-
-
-# ==================== Group Management Settings ====================
-_group_settings_cache: Dict[int, Any] = {}
-
-DEFAULT_GROUP_SETTINGS: Dict[str, Any] = {
-    "auto_delete_minutes": 0,
-    "join_req_notify": True,
-    "join_req_dm": True,
-    "join_req_dm_text": None,
-    "join_req_auto_approve": False,
-    "anti_link": False,
-    "anti_flood": False,
-    "welcome_enabled": False,
-    "welcome_text": None,
-    "warns": {},
-}
-
-
-def get_group_settings(chat_id: int) -> Dict[str, Any]:
-    """Returns per-group management settings with 60s in-memory cache."""
-    cid = int(chat_id)
-    now = time.time()
-    cached = _group_settings_cache.get(cid)
-    if cached and now < cached[0]:
-        return _copy_doc(cached[1])
-
-    doc = None
-    if _db is not None:
-        try:
-            doc = _db.group_settings.find_one({"chat_id": cid})
-        except Exception as e:
-            logger.warning(f"get_group_settings({cid}) failed: {e}")
-
-    merged = _copy_doc(DEFAULT_GROUP_SETTINGS)
-    merged["chat_id"] = cid
-    if doc:
-        for k, v in doc.items():
-            if k != "_id":
-                merged[k] = v
-
-    _group_settings_cache[cid] = (now + 60.0, _copy_doc(merged))
-    return _copy_doc(merged)
-
-
-def save_group_settings(chat_id: int, data: Dict[str, Any]):
-    """Saves per-group management settings immediately to cache and FIFO DB writer."""
-    cid = int(chat_id)
-    snapshot = _copy_doc(data)
-    snapshot["chat_id"] = cid
-    snapshot.pop("_id", None)
-    _group_settings_cache[cid] = (time.time() + 60.0, _copy_doc(snapshot))
-
-    if _db is not None:
-        def _write_gs():
-            try:
-                _db.group_settings.update_one(
-                    {"chat_id": cid},
-                    {"$set": snapshot},
-                    upsert=True
-                )
-            except Exception as e:
-                logger.error(f"save_group_settings({cid}) failed: {e}")
-        _db_write_executor.submit(_write_gs)
 
