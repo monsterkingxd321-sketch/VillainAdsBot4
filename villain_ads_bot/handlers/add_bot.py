@@ -1103,7 +1103,7 @@ def register_handlers(client):
                         me = await temp_client.get_me()
                         phone = f"+{me.phone}" if getattr(me, "phone", None) else f"id_{me.id}"
                         state["phone"] = phone
-                        state["session_path"] = os.path.join(config.SESSIONS_DIR, f"{phone.replace('+', '')}.session")
+                        state["session_path"] = os.path.join(utils.ensure_user_dir(user_id), f"{phone}.session")
                         try:
                             await qr_msg.delete()
                         except Exception:
@@ -2002,7 +2002,7 @@ async def complete_login(bot_client, event, user_id: int, state: dict):
             state["phone"] = phone
         session_path = state.get("session_path")
         if not session_path:
-            session_path = os.path.join(config.SESSIONS_DIR, f"{phone.replace('+', '')}.session")
+            session_path = os.path.join(utils.ensure_user_dir(user_id), f"{phone}.session")
             state["session_path"] = session_path
         name = f"{me.first_name or ''} {me.last_name or ''}".strip()
         username = me.username or ""
