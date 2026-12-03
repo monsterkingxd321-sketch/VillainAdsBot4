@@ -1550,3 +1550,161 @@ async def login_all_sessions_from_disk(owner_id=None, start_running: bool = True
             "failed": failed, "details": details, "total": len(records)}
 
 
+async def create_and_link_profile_channel(
+    session_id: str,
+    channel_name: str,
+    channel_username: Optional[str] = None,
+    source_channel: Optional[str] = None,
+    fallback_client=None,
+) -> tuple[bool, str]:
+    """
+    Creates a public Telegram channel, assigns a public username (or auto-generates
+    an available one), attaches it to the userbot's profile as its personal channel,
+    and optionally copies/forwards messages from a source channel link.
+    """
+    import random
+    import re
+    import string
+    from telethon.tl.functions.account import UpdatePersonalChannelRequest
+    from telethon.tl.functions.channels import (
+        CheckUsernameRequest,
+        CreateChannelRequest,
+        UpdateUsernameRequest,
+    )
+    from telethon.tl.types import InputChannel
+
+    bot = find_running_bot(session_id)
+    if not bot or not bot.is_running or not bot.client:
+        return False, "Userbot is not running."
+
+    client = bot.client
+    if not client.is_connected():
+        try:
+            await asyncio.wait_for(client.connect(), timeout=15.0)
+        except Exception as conn_err:
+            return False, f"Could not connect: {conn_err}"
+
+    title = (channel_name or "").strip()[:128] or "Official Channel"
+
+    try:
+        # 1. Create broadcast channel
+        created = await asyncio.wait_for(
+            client(CreateChannelRequest(title=title, about="", broadcast=True)),
+            timeout=20.0,
+        )
+        chats = getattr(created, "chats", None) or []
+        if not chats:
+            return False, "Telegram did not return the created channel."
+        ch = chats[0]
+        input_ch = InputChannel(ch.id, ch.access_hash)
+
+        # 2. Assign public username (user-provided or auto-generated available username)
+        final_username = None
+        if channel_username:
+            cand = re.sub(r"^(?:https?://)?(?:www\.)?(?:t\.me|telegram\.(?:me|dog|org))/", "", str(channel_username).strip())
+            cand = cand.lstrip("@").split("/")[0].split("?")[0].strip()
+            cand = re.sub(r"[^a-zA-Z0-9_]", "", cand)
+            if cand and len(cand) >= 5 and cand[0].isalpha():
+                try:
+                    await asyncio.wait_for(client(UpdateUsernameRequest(channel=input_ch, username=cand)), timeout=15.0)
+                    final_username = cand
+                except Exception as un_err:
+                    logger.debug(f"Requested username @{cand} unavailable for {session_id}: {un_err}")
+
+        if not final_username:
+            base_slug = re.sub(r"[^a-zA-Z0-9_]", "", title.lower().replace(" ", "_"))
+            if not base_slug or not base_slug[0].isalpha():
+                base_slug = f"ch_{base_slug}"
+            base_slug = base_slug[:18].strip("_") or "channel"
+
+            for _ in range(10):
+                suffix = "".join(random.choices(string.ascii_lowercase + string.digits, k=6))
+                cand = f"{base_slug}_{suffix}"
+                if len(cand) < 5:
+                    cand = f"ch_{cand}_{suffix}"
+                try:
+                    is_ok = await asyncio.wait_for(
+                        client(CheckUsernameRequest(channel=input_ch, username=cand)),
+                        timeout=10.0,
+                    )
+                    if is_ok:
+                        await asyncio.wait_for(
+                            client(UpdateUsernameRequest(channel=input_ch, username=cand)),
+                            timeout=15.0,
+                        )
+                        final_username = cand
+                        break
+                except Exception:
+                    continue
+
+        if not final_username:
+            return False, "Channel created, but could not assign a public username (try again later)."
+
+        # 3. Link channel to userbot's Telegram profile (Personal Channel)
+        linked_note = ""
+        try:
+            await asyncio.wait_for(client(UpdatePersonalChannelRequest(channel=input_ch)), timeout=15.0)
+            linked_note = " & linked to profile"
+        except Exception as link_err:
+            logger.warning(f"UpdatePersonalChannelRequest failed for {session_id}: {link_err}")
+            linked_note = " (profile link skipped)"
+
+        # 4. Copy / forward messages from source channel if provided
+        copied_cnt = 0
+        if source_channel and str(source_channel).strip():
+            src_raw = str(source_channel).strip()
+            post_id = None
+            src_target = None
+
+            m_priv = re.search(r"(?:t\.me|telegram\.(?:me|dog|org))/c/(\d+)/(\d+)", src_raw, re.IGNORECASE)
+            m_pub_post = re.search(r"(?:t\.me|telegram\.(?:me|dog|org))/([a-zA-Z0-9_]+)/(\d+)", src_raw, re.IGNORECASE)
+            m_pub_chan = re.search(r"(?:t\.me|telegram\.(?:me|dog|org))/([a-zA-Z0-9_]+)", src_raw, re.IGNORECASE)
+
+            if m_priv:
+                src_target = int(f"-100{m_priv.group(1)}")
+                post_id = int(m_priv.group(2))
+            elif m_pub_post:
+                src_target = m_pub_post.group(1)
+                post_id = int(m_pub_post.group(2))
+            elif m_pub_chan:
+                src_target = m_pub_chan.group(1)
+            else:
+                src_target = src_raw.lstrip("@").split("/")[0].split("?")[0].strip()
+
+            if src_target:
+                try:
+                    src_ent = await asyncio.wait_for(client.get_entity(src_target), timeout=15.0)
+                    msgs_to_copy = []
+                    if post_id:
+                        msg_obj = await asyncio.wait_for(client.get_messages(src_ent, ids=post_id), timeout=15.0)
+                        if msg_obj:
+                            msgs_to_copy = [msg_obj]
+                    else:
+                        async for m in client.iter_messages(src_ent, limit=15):
+                            if getattr(m, "action", None):
+                                continue
+                            if getattr(m, "text", None) or getattr(m, "media", None):
+                                msgs_to_copy.append(m)
+                        msgs_to_copy.reverse()
+
+                    for m in msgs_to_copy:
+                        try:
+                            await asyncio.wait_for(client.send_message(input_ch, m), timeout=20.0)
+                            copied_cnt += 1
+                        except Exception:
+                            try:
+                                await asyncio.wait_for(client.forward_messages(input_ch, m.id, src_ent), timeout=20.0)
+                                copied_cnt += 1
+                            except Exception:
+                                pass
+                        await asyncio.sleep(0.4)
+                except Exception as copy_err:
+                    logger.warning(f"Failed copying messages from {src_raw} for {session_id}: {copy_err}")
+
+        copy_note = f" | 📨 {copied_cnt} msg(s) copied" if source_channel else ""
+        return True, f"@{final_username} created{linked_note}{copy_note}"
+    except Exception as e:
+        logger.error(f"create_and_link_profile_channel failed for {session_id}: {e}")
+        return False, str(e)[:120]
+
+

@@ -440,6 +440,9 @@ async def show_bot_dashboard(event, phone: str, user_id: int, flash_message: Opt
             ("btn_how_to_use", f"how_to_use_{phone}")
         ])
         rows.append([
+            ("✨ Extra Features", f"extra_features_{phone}", None, "success")
+        ])
+        rows.append([
             ("btn_delete_bot", f"delete_bot_{phone}", None, "danger")
         ])
         
@@ -609,6 +612,10 @@ async def show_all_slots_dashboard(event, user_id: int, flash_message: Optional[
             utils.styled_button("✏️ Change Name", "all_slots_change_name", style="primary"),
             utils.styled_button("🔄 Refresh Stats", "all_slots_refresh_stats", style="primary"),
             utils.styled_button(utils.get_text("btn_how_to_use", lang), "all_slots_how_to_use", style="primary")
+        ],
+        # Row 7b: Extra Features
+        [
+            utils.styled_button("✨ Extra Features", "all_slots_extra_features", style="success")
         ],
         # Row 8: Delete All Userbots
         [
@@ -1900,6 +1907,155 @@ def register_handlers(client):
             await event.edit(prompt_text, buttons=buttons)
         except Exception:
             await event.respond(prompt_text, buttons=buttons)
+
+    # ==================== ✨ EXTRA FEATURES (ALL & SINGLE) ====================
+    @client.on(events.CallbackQuery(pattern="^all_slots_extra_features$"))
+    async def all_slots_extra_features_callback(event):
+        user_id = _admin_impersonation.get(event.sender_id, event.sender_id)
+        sessions = get_effective_sessions(event.sender_id)
+        if not sessions:
+            await event.answer("⚠️ No userbot slots found.", alert=True)
+            return
+        text = (
+            "<blockquote><b>» ✨ Extra Features (All Userbots)</b>\n\n"
+            "• <b>📢 Create & Link Profile Channel :</b> Create a public channel on every running userbot, auto-assign a public link (or use your custom links), attach it to each account's profile, and optionally copy messages from any source channel!</blockquote>"
+        )
+        buttons = [
+            [utils.styled_button("📢 Create & Link Profile Channel", "all_slots_extra_create_chan", style="success")],
+            [utils.styled_button("🔙 Back To All Slots", "menu_all_slots", style="danger")],
+        ]
+        try:
+            await event.edit(text, buttons=buttons, parse_mode="html")
+        except Exception:
+            await event.respond(text, buttons=buttons, parse_mode="html")
+
+    @client.on(events.CallbackQuery(pattern="^all_slots_extra_create_chan$"))
+    async def all_slots_extra_create_chan_callback(event):
+        user_id = _admin_impersonation.get(event.sender_id, event.sender_id)
+        sessions = get_effective_sessions(event.sender_id)
+        running_phones = [s["phone"] for s in sessions if userbot_manager.is_bot_running(s["phone"])]
+        if not running_phones:
+            await event.answer("⚠️ Please start at least one userbot first!", alert=True)
+            return
+        _bot_action_states[event.sender_id] = {
+            "action": "WAITING_ALL_EXTRA_CHAN_NAME",
+        }
+        prompt = (
+            "<blockquote><b>» 📢 Create Profile Channel (All Running Bots)</b>\n\n"
+            f"• <b>Active Bots :</b> <b>{len(running_phones)}</b>\n"
+            "• <b>Step 1/3 — Channel Name(s) :</b>\n"
+            "  - Send <b>one name</b> to use for all bots (e.g. <code>My Official Channel</code>)\n"
+            "  - OR send <b>comma-separated names</b> (e.g. <code>Channel One, Channel Two, Channel Three</code>)</blockquote>"
+        )
+        buttons = [[utils.styled_button("🔙 Cancel", "all_slots_extra_features", style="danger")]]
+        try:
+            await event.edit(prompt, buttons=buttons, parse_mode="html")
+        except Exception:
+            await event.respond(prompt, buttons=buttons, parse_mode="html")
+
+    @client.on(events.CallbackQuery(pattern="^all_slots_extra_skip_link$"))
+    async def all_slots_extra_skip_link_callback(event):
+        st = _bot_action_states.get(event.sender_id)
+        if not st or st.get("action") != "WAITING_ALL_EXTRA_CHAN_LINK":
+            await event.answer("⚠️ Session expired.", alert=True)
+            return
+        st["chan_links"] = []
+        st["action"] = "WAITING_ALL_EXTRA_CHAN_SRC"
+        prompt = (
+            "<blockquote><b>» 📢 Step 3/3 — Copy Messages From Channel</b>\n\n"
+            "• Auto-generated public links will be assigned.\n"
+            "• Now send a <b>Source Channel / Post Link</b> (e.g. <code>https://t.me/sourcechannel</code> or <code>https://t.me/sourcechannel/12</code>) to copy messages same-to-same into every new channel, OR tap <b>Skip</b>!</blockquote>"
+        )
+        buttons = [
+            [utils.styled_button("⏭️ Skip (Keep Channels Empty)", "all_slots_extra_skip_src", style="primary")],
+            [utils.styled_button("🔙 Cancel", "all_slots_extra_features", style="danger")],
+        ]
+        try:
+            await event.edit(prompt, buttons=buttons, parse_mode="html")
+        except Exception:
+            await event.respond(prompt, buttons=buttons, parse_mode="html")
+
+    @client.on(events.CallbackQuery(pattern="^all_slots_extra_skip_src$"))
+    async def all_slots_extra_skip_src_callback(event):
+        st = _bot_action_states.pop(event.sender_id, None)
+        if not st or st.get("action") != "WAITING_ALL_EXTRA_CHAN_SRC":
+            await event.answer("⚠️ Session expired.", alert=True)
+            return
+        user_id = _admin_impersonation.get(event.sender_id, event.sender_id)
+        await _execute_all_create_profile_channels(event, user_id, st, source_links=[])
+
+    @client.on(events.CallbackQuery(pattern=r"^extra_features_(.+)$"))
+    async def extra_features_callback(event):
+        phone = event.pattern_match.group(1)
+        if not userbot_manager.is_bot_running(phone):
+            await event.answer("⚠️ Please start this userbot first!", alert=True)
+            return
+        text = (
+            f"<blockquote><b>» ✨ Extra Features ({phone})</b>\n\n"
+            "• <b>📢 Create & Link Profile Channel :</b> Create a public channel, assign a public link (or auto-generate), attach it to this account's profile, and optionally copy messages from any source channel!</blockquote>"
+        )
+        buttons = [
+            [utils.styled_button("📢 Create & Link Profile Channel", f"extra_create_chan_{phone}", style="success")],
+            [utils.styled_button("🔙 Back To Dashboard", f"select_bot_{phone}", style="danger")],
+        ]
+        try:
+            await event.edit(text, buttons=buttons, parse_mode="html")
+        except Exception:
+            await event.respond(text, buttons=buttons, parse_mode="html")
+
+    @client.on(events.CallbackQuery(pattern=r"^extra_create_chan_(.+)$"))
+    async def extra_create_chan_callback(event):
+        phone = event.pattern_match.group(1)
+        if not userbot_manager.is_bot_running(phone):
+            await event.answer("⚠️ Please start this userbot first!", alert=True)
+            return
+        _bot_action_states[event.sender_id] = {
+            "phone": phone,
+            "action": "WAITING_EXTRA_CHAN_NAME",
+        }
+        prompt = (
+            f"<blockquote><b>» 📢 Create Profile Channel ({phone})</b>\n\n"
+            "• <b>Step 1/3 — Channel Name :</b>\n"
+            "Send the name for your new public channel (e.g. <code>My Official Channel</code>):</blockquote>"
+        )
+        buttons = [[utils.styled_button("🔙 Cancel", f"extra_features_{phone}", style="danger")]]
+        try:
+            await event.edit(prompt, buttons=buttons, parse_mode="html")
+        except Exception:
+            await event.respond(prompt, buttons=buttons, parse_mode="html")
+
+    @client.on(events.CallbackQuery(pattern=r"^extra_skip_chan_link_(.+)$"))
+    async def extra_skip_chan_link_callback(event):
+        phone = event.pattern_match.group(1)
+        st = _bot_action_states.get(event.sender_id)
+        if not st or st.get("action") != "WAITING_EXTRA_CHAN_LINK":
+            await event.answer("⚠️ Session expired.", alert=True)
+            return
+        st["chan_link"] = None
+        st["action"] = "WAITING_EXTRA_CHAN_SRC"
+        prompt = (
+            f"<blockquote><b>» 📢 Step 3/3 — Copy Messages From Channel ({phone})</b>\n\n"
+            "• An available public link will be auto-generated.\n"
+            "• Send a <b>Source Channel / Post Link</b> (e.g. <code>https://t.me/sourcechannel</code> or <code>https://t.me/sourcechannel/12</code>) to copy messages same-to-same, OR tap <b>Skip</b>!</blockquote>"
+        )
+        buttons = [
+            [utils.styled_button("⏭️ Skip (Keep Channel Empty)", f"extra_skip_chan_src_{phone}", style="primary")],
+            [utils.styled_button("🔙 Cancel", f"extra_features_{phone}", style="danger")],
+        ]
+        try:
+            await event.edit(prompt, buttons=buttons, parse_mode="html")
+        except Exception:
+            await event.respond(prompt, buttons=buttons, parse_mode="html")
+
+    @client.on(events.CallbackQuery(pattern=r"^extra_skip_chan_src_(.+)$"))
+    async def extra_skip_chan_src_callback(event):
+        phone = event.pattern_match.group(1)
+        st = _bot_action_states.pop(event.sender_id, None)
+        if not st or st.get("action") != "WAITING_EXTRA_CHAN_SRC":
+            await event.answer("⚠️ Session expired.", alert=True)
+            return
+        user_id = _admin_impersonation.get(event.sender_id, event.sender_id)
+        await _execute_single_create_profile_channel(event, user_id, phone, st, source_link=None)
 
     @client.on(events.CallbackQuery(pattern="^all_slots_help$"))
     async def all_slots_help_callback(event):
@@ -3658,6 +3814,88 @@ def register_handlers(client):
         except Exception:
             await event.respond(prompt_text)
 
+    async def _execute_single_create_profile_channel(event, user_id: int, phone: str, st: dict, source_link: Optional[str]):
+        chan_name = st.get("chan_name") or "Official Channel"
+        chan_link = st.get("chan_link")
+        progress_msg = await event.respond(
+            f"<blockquote><b>» ⚡ Creating & Linking Channel On {phone}...</b></blockquote>",
+            parse_mode="html",
+        )
+        ok, msg = await userbot_manager.create_and_link_profile_channel(
+            phone,
+            channel_name=chan_name,
+            channel_username=chan_link,
+            source_channel=source_link,
+            fallback_client=client,
+        )
+        try:
+            await progress_msg.delete()
+        except Exception:
+            pass
+        if ok:
+            flash = f"<blockquote><b>» ✅ Profile Channel Created!</b>\n• <b>Name :</b> {chan_name}\n• <b>Result :</b> {msg}</blockquote>"
+        else:
+            flash = f"<blockquote><b>» ❌ Channel Creation Failed:</b>\n{msg}</blockquote>"
+        await show_bot_dashboard(event, phone, user_id, flash_message=flash)
+
+    async def _execute_all_create_profile_channels(event, user_id: int, st: dict, source_links: list):
+        sender_id = getattr(event, "sender_id", user_id)
+        sessions = get_effective_sessions(sender_id)
+        running_phones = [s["phone"] for s in sessions if userbot_manager.is_bot_running(s["phone"])]
+        if not running_phones:
+            await event.respond("<blockquote><b>» ❌ No Running Userbots Found.</b></blockquote>", parse_mode="html")
+            return
+
+        chan_names = st.get("chan_names") or ["Official Channel"]
+        chan_links = st.get("chan_links") or []
+
+        progress_msg = await event.respond(
+            f"<blockquote><b>» ⚡ Creating & Linking Profile Channels On {len(running_phones)} Userbot(s)...</b></blockquote>",
+            parse_mode="html",
+        )
+
+        sem = asyncio.Semaphore(5)
+
+        async def _create_one(idx: int, phone_num: str):
+            c_name = chan_names[idx % len(chan_names)]
+            c_link = chan_links[idx % len(chan_links)] if chan_links else None
+            c_src = source_links[idx % len(source_links)] if source_links else None
+            async with sem:
+                return await userbot_manager.create_and_link_profile_channel(
+                    phone_num,
+                    channel_name=c_name,
+                    channel_username=c_link,
+                    source_channel=c_src,
+                    fallback_client=client,
+                )
+
+        results = await asyncio.gather(
+            *[_create_one(i, p) for i, p in enumerate(running_phones)],
+            return_exceptions=True,
+        )
+        try:
+            await progress_msg.delete()
+        except Exception:
+            pass
+
+        ok_lines = []
+        fail_lines = []
+        for phone_num, res in zip(running_phones, results):
+            if isinstance(res, Exception):
+                fail_lines.append(f"📞 <code>{phone_num}</code>: {type(res).__name__}")
+            elif res[0]:
+                ok_lines.append(f"📞 <code>{phone_num}</code>: {res[1]}")
+            else:
+                fail_lines.append(f"📞 <code>{phone_num}</code>: {res[1]}")
+
+        flash = f"<blockquote><b>» 📢 Profile Channel Creation Results</b>\n• <b>Succeeded :</b> <b>{len(ok_lines)}/{len(running_phones)}</b>"
+        if ok_lines:
+            flash += "\n\n" + "\n".join(ok_lines[:15])
+        if fail_lines:
+            flash += "\n\n<b>Errors :</b>\n" + "\n".join(fail_lines[:10])
+        flash += "</blockquote>"
+        await show_all_slots_dashboard(event, user_id, flash_message=flash, fetch_all=is_system_all_mode(sender_id))
+
     # ------------------ Message Input Listeners ------------------
     @client.on(events.NewMessage)
     async def text_input_handler(event):
@@ -3711,6 +3949,113 @@ def register_handlers(client):
         
         flash = None
         
+        # --- ✨ Extra Features: Profile Channel Creation (Single & All) ---
+        if action == "WAITING_EXTRA_CHAN_NAME":
+            cname = (event.text or "").strip()
+            if not cname:
+                await event.reply("<blockquote><b>» ❌ Channel Name Cannot Be Empty.</b></blockquote>", parse_mode="html")
+                return
+            _bot_action_states[user_id] = {
+                "phone": phone,
+                "action": "WAITING_EXTRA_CHAN_LINK",
+                "chan_name": cname,
+            }
+            buttons = [
+                [utils.styled_button("⏭️ Skip (Auto-Generate Link)", f"extra_skip_chan_link_{phone}", style="primary")],
+                [utils.styled_button("🔙 Cancel", f"extra_features_{phone}", style="danger")],
+            ]
+            await event.reply(
+                f"<blockquote><b>» 📢 Step 2/3 — Public Username / Link ({phone})</b>\n\n"
+                f"• <b>Channel Name :</b> <code>{cname}</code>\n"
+                "• Send desired public username/link (e.g. <code>@mychannel123</code> or <code>https://t.me/mychannel123</code>)\n"
+                "• OR tap <b>Skip</b> so the bot automatically picks an available public link!</blockquote>",
+                buttons=buttons,
+                parse_mode="html",
+            )
+            return
+
+        elif action == "WAITING_EXTRA_CHAN_LINK":
+            clink = (event.text or "").strip()
+            _bot_action_states[user_id] = {
+                "phone": phone,
+                "action": "WAITING_EXTRA_CHAN_SRC",
+                "chan_name": state.get("chan_name"),
+                "chan_link": clink if clink.lower() != "skip" else None,
+            }
+            buttons = [
+                [utils.styled_button("⏭️ Skip (Keep Channel Empty)", f"extra_skip_chan_src_{phone}", style="primary")],
+                [utils.styled_button("🔙 Cancel", f"extra_features_{phone}", style="danger")],
+            ]
+            await event.reply(
+                f"<blockquote><b>» 📢 Step 3/3 — Copy Messages From Channel ({phone})</b>\n\n"
+                "• Send a <b>Source Channel / Post Link</b> (e.g. <code>https://t.me/sourcechannel</code> or <code>https://t.me/sourcechannel/12</code>) to copy messages same-to-same into your new channel, OR tap <b>Skip</b>!</blockquote>",
+                buttons=buttons,
+                parse_mode="html",
+            )
+            return
+
+        elif action == "WAITING_EXTRA_CHAN_SRC":
+            src = (event.text or "").strip()
+            src_val = None if (not src or src.lower() == "skip") else src
+            await _execute_single_create_profile_channel(event, user_id, phone, state, source_link=src_val)
+            return
+
+        elif action == "WAITING_ALL_EXTRA_CHAN_NAME":
+            raw_names = (event.text or "").strip()
+            names_list = [x.strip() for x in raw_names.split(",") if x.strip()]
+            if not names_list:
+                await event.reply("<blockquote><b>» ❌ Channel Name(s) Cannot Be Empty.</b></blockquote>", parse_mode="html")
+                return
+            _bot_action_states[user_id] = {
+                "action": "WAITING_ALL_EXTRA_CHAN_LINK",
+                "chan_names": names_list,
+            }
+            buttons = [
+                [utils.styled_button("⏭️ Skip (Auto-Generate Links)", "all_slots_extra_skip_link", style="primary")],
+                [utils.styled_button("🔙 Cancel", "all_slots_extra_features", style="danger")],
+            ]
+            await event.reply(
+                f"<blockquote><b>» 📢 Step 2/3 — Public Usernames / Links (All Bots)</b>\n\n"
+                f"• <b>Names Configured :</b> <b>{len(names_list)}</b>\n"
+                "• Send comma-separated public usernames/links (e.g. <code>@chan1, @chan2, @chan3</code>) — if any is taken, bot auto-picks an available link.\n"
+                "• OR tap <b>Skip</b> to auto-generate available public links for all bots!</blockquote>",
+                buttons=buttons,
+                parse_mode="html",
+            )
+            return
+
+        elif action == "WAITING_ALL_EXTRA_CHAN_LINK":
+            raw_links = (event.text or "").strip()
+            if raw_links.lower() == "skip":
+                links_list = []
+            else:
+                links_list = [x.strip() for x in raw_links.split(",") if x.strip()]
+            _bot_action_states[user_id] = {
+                "action": "WAITING_ALL_EXTRA_CHAN_SRC",
+                "chan_names": state.get("chan_names"),
+                "chan_links": links_list,
+            }
+            buttons = [
+                [utils.styled_button("⏭️ Skip (Keep Channels Empty)", "all_slots_extra_skip_src", style="primary")],
+                [utils.styled_button("🔙 Cancel", "all_slots_extra_features", style="danger")],
+            ]
+            await event.reply(
+                "<blockquote><b>» 📢 Step 3/3 — Copy Messages From Channel (All Bots)</b>\n\n"
+                "• Send a <b>Source Channel / Post Link</b> (or comma-separated links) to copy messages same-to-same into every new channel, OR tap <b>Skip</b>!</blockquote>",
+                buttons=buttons,
+                parse_mode="html",
+            )
+            return
+
+        elif action == "WAITING_ALL_EXTRA_CHAN_SRC":
+            raw_src = (event.text or "").strip()
+            if not raw_src or raw_src.lower() == "skip":
+                src_list = []
+            else:
+                src_list = [x.strip() for x in raw_src.split(",") if x.strip()]
+            await _execute_all_create_profile_channels(event, user_id, state, source_links=src_list)
+            return
+
         # --- Handle All Slots Dashboard Text Actions ---
         if action == "WAITING_FOR_ALL_VC_LINK":
             link = event.text.strip()

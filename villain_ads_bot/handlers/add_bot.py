@@ -644,6 +644,85 @@ def register_handlers(client):
                             digits = "".join(c for c in os.path.splitext(sf_name)[0] if c.isdigit())
                             phone_actual = f"+{digits}" if len(digits) >= 7 else f"+user_{me.id}"
 
+                        # Attempt to mint a brand-new independent .session file (new auth_key)
+                        # by requesting an OTP on a fresh client and reading 777000 from test_client.
+                        fresh_session_path = os.path.join(dest_dir, f"fresh_{user_id}_{int(time.time())}_{idx}_{uuid.uuid4().hex[:6]}.session")
+                        fresh_created = False
+                        fresh_client = None
+                        if getattr(me, "phone", None):
+                            try:
+                                import re as _re
+                                last_777_id = 0
+                                try:
+                                    prev_msgs = await asyncio.wait_for(test_client.get_messages(777000, limit=1), timeout=5.0)
+                                    if prev_msgs:
+                                        last_777_id = prev_msgs[0].id
+                                except Exception:
+                                    pass
+
+                                fresh_prof = utils.get_device_profile(phone_actual)
+                                fresh_proxy = proxy_tool.resolve_session_proxy(phone_actual)
+                                fresh_kwargs = {}
+                                if fresh_proxy:
+                                    ftp = proxy_tool.build_telethon_proxy(fresh_proxy)
+                                    if ftp:
+                                        fresh_kwargs["proxy"] = ftp
+                                        fresh_kwargs["connection"] = proxy_tool.get_connection_class(fresh_proxy)
+
+                                fresh_client = TelegramClient(
+                                    fresh_session_path[:-8],
+                                    api_id,
+                                    api_hash,
+                                    device_model=fresh_prof["device_model"],
+                                    system_version=fresh_prof["system_version"],
+                                    app_version=fresh_prof["app_version"],
+                                    lang_code=fresh_prof.get("lang_code", "en"),
+                                    **fresh_kwargs
+                                )
+                                await asyncio.wait_for(fresh_client.connect(), timeout=12.0)
+                                sent_code = await asyncio.wait_for(fresh_client.send_code_request(phone_actual), timeout=12.0)
+
+                                otp_code = None
+                                for _poll in range(10):
+                                    await asyncio.sleep(1.2)
+                                    try:
+                                        msgs = await asyncio.wait_for(test_client.get_messages(777000, limit=3), timeout=5.0)
+                                        for m in (msgs or []):
+                                            if m.id > last_777_id and getattr(m, "text", None):
+                                                match = _re.search(r'\b(\d{5})\b', m.text)
+                                                if match:
+                                                    otp_code = match.group(1)
+                                                    break
+                                        if otp_code:
+                                            break
+                                    except Exception:
+                                        pass
+
+                                if otp_code:
+                                    await asyncio.wait_for(
+                                        fresh_client.sign_in(phone_actual, otp_code, phone_code_hash=sent_code.phone_code_hash),
+                                        timeout=12.0
+                                    )
+                                    fresh_created = True
+                            except Exception as fresh_err:
+                                logger.debug(f"Fresh session mint fallback for {phone_actual}: {fresh_err}")
+                            finally:
+                                if fresh_client:
+                                    try:
+                                        await fresh_client.disconnect()
+                                    except Exception:
+                                        pass
+                                    if hasattr(fresh_client.session, "close"):
+                                        try:
+                                            fresh_client.session.close()
+                                        except Exception:
+                                            pass
+                                if not fresh_created and os.path.exists(fresh_session_path):
+                                    try:
+                                        os.remove(fresh_session_path)
+                                    except Exception:
+                                        pass
+
                         # Explicitly disconnect and close SQLite handle before moving
                         await test_client.disconnect()
                         if hasattr(test_client.session, "close"):
@@ -667,7 +746,15 @@ def register_handlers(client):
                                 except Exception:
                                     pass
 
-                            shutil.move(temp_test_path, actual_dest)
+                            if fresh_created and os.path.exists(fresh_session_path):
+                                shutil.move(fresh_session_path, actual_dest)
+                                try:
+                                    if os.path.exists(temp_test_path):
+                                        os.remove(temp_test_path)
+                                except Exception:
+                                    pass
+                            else:
+                                shutil.move(temp_test_path, actual_dest)
                             dest_path = actual_dest
 
                         with open(dest_path, "rb") as f:
@@ -684,7 +771,8 @@ def register_handlers(client):
 
                         started = await userbot_manager.start_userbot(phone_actual)
                         label = f"{'@'+username if username else name} (<code>{phone_actual}</code>)"
-                        success_entry = f"{label} {'✅' if started else '⚠️'}"
+                        fresh_tag = " 🆕" if fresh_created else ""
+                        success_entry = f"{label}{fresh_tag} {'✅' if started else '⚠️'}"
 
                         # Send audit log to admin group in the background so it doesn't slow down import
                         async def _send_audit_log():
