@@ -983,7 +983,13 @@ def register_handlers(client):
             pass
 
         candidates = config.get_api_candidates()
-        proxy_cfg = proxy_tool.get_telethon_proxy()
+        qr_proxy = proxy_tool.get_default_proxy()
+        qr_kwargs = {}
+        if qr_proxy:
+            tp = proxy_tool.build_telethon_proxy(qr_proxy)
+            if tp:
+                qr_kwargs["proxy"] = tp
+                qr_kwargs["connection"] = proxy_tool.get_connection_class(qr_proxy)
         temp_client = None
         qr_login = None
         last_err = None
@@ -995,13 +1001,13 @@ def register_handlers(client):
                     StringSession(),
                     api_id,
                     api_hash,
-                    proxy=proxy_cfg,
                     device_model="VillainAdsBot Desktop",
                     system_version="Windows 11",
                     app_version="4.16.8 x64",
                     connection_retries=2,
                     retry_delay=1,
                     timeout=10,
+                    **qr_kwargs,
                 )
                 await asyncio.wait_for(cand.connect(), timeout=12.0)
                 qr_login = await asyncio.wait_for(cand.qr_login(), timeout=12.0)
@@ -1282,7 +1288,7 @@ def register_handlers(client):
 
             os.makedirs(config.DOWNLOADS_DIR, exist_ok=True)
             safe_fname = fname or ("archive.zip" if is_zip else "uploaded.session")
-            temp_dl = os.path.join(config.DOWNLOADS_DIR, f"sess_dl_{user_id}_{int(time.time())}_{safe_fname}")
+            temp_dl = os.path.join(config.DOWNLOADS_DIR, f"sess_dl_{user_id}_{int(time.time())}_{uuid.uuid4().hex[:6]}_{safe_fname}")
             try:
                 await client.download_media(event.media, file=temp_dl)
             except Exception as dl_err:
@@ -1292,9 +1298,29 @@ def register_handlers(client):
                 return
 
             session_files = []
+            txt_session_files = []
             extract_dir = None
             if is_sess and not is_zip:
-                session_files = [(temp_dl, safe_fname)]
+                if safe_fname.lower().endswith(".txt"):
+                    extract_dir = os.path.join(config.DOWNLOADS_DIR, f"sess_txt_{user_id}_{int(time.time())}_{uuid.uuid4().hex[:6]}")
+                    os.makedirs(extract_dir, exist_ok=True)
+                    try:
+                        with open(temp_dl, "r", encoding="utf-8", errors="ignore") as f:
+                            raw_txt = f.read()
+                        valid_lines = [
+                            ln.strip() for ln in raw_txt.splitlines()
+                            if len(ln.strip()) >= 80 and " " not in ln.strip()
+                        ]
+                        for l_idx, ln in enumerate(valid_lines):
+                            target_p = os.path.join(extract_dir, f"txt_{l_idx}_{safe_fname}")
+                            with open(target_p, "w", encoding="utf-8") as dst:
+                                dst.write(ln)
+                            lbl = f"{safe_fname}#{l_idx + 1}" if len(valid_lines) > 1 else safe_fname
+                            session_files.append((target_p, lbl))
+                    except Exception:
+                        session_files = [(temp_dl, safe_fname)]
+                else:
+                    session_files = [(temp_dl, safe_fname)]
             elif is_zip:
                 try:
                     extract_dir = os.path.join(config.DOWNLOADS_DIR, f"sess_zip_{user_id}_{int(time.time())}")
@@ -1307,11 +1333,29 @@ def register_handlers(client):
                             if not base or base.startswith("."):
                                 continue
                             base_lower = base.lower()
-                            if base_lower.endswith(".session") or base_lower.endswith(".txt"):
+                            if base_lower.endswith(".session"):
                                 target_p = os.path.join(extract_dir, f"sess_{idx}_{base}")
                                 with zf.open(member) as src, open(target_p, "wb") as dst:
                                     dst.write(src.read())
                                 session_files.append((target_p, base))
+                            elif base_lower.endswith(".txt"):
+                                try:
+                                    raw_txt = zf.read(member).decode("utf-8", errors="ignore")
+                                except Exception:
+                                    raw_txt = ""
+                                # Support single or multi-line string sessions; skip non-session .txt files
+                                valid_lines = [
+                                    ln.strip() for ln in raw_txt.splitlines()
+                                    if len(ln.strip()) >= 80 and " " not in ln.strip()
+                                ]
+                                for l_idx, ln in enumerate(valid_lines):
+                                    target_p = os.path.join(extract_dir, f"txt_{idx}_{l_idx}_{base}")
+                                    with open(target_p, "w", encoding="utf-8") as dst:
+                                        dst.write(ln)
+                                    lbl = f"{base}#{l_idx + 1}" if len(valid_lines) > 1 else base
+                                    txt_session_files.append((target_p, lbl))
+                    if txt_session_files:
+                        session_files.extend(txt_session_files)
                 except Exception as zip_err:
                     utils.report_error("add_bot.zip_extraction", zip_err)
                     await prog.edit(f"<blockquote><b>» ❌ Zip Extraction Failed</b>\n\n⚠️ <i>Could not extract zip archive: {zip_err}</i></blockquote>", parse_mode="html")
@@ -1333,7 +1377,7 @@ def register_handlers(client):
                     pass
                 return
 
-            session_files = session_files[:remaining]
+            session_files = session_files[:max(remaining * 2, remaining + 10)]
             pending_sessions, failures = [], []
             import shutil
 
@@ -1341,7 +1385,7 @@ def register_handlers(client):
             os.makedirs(dest_dir, exist_ok=True)
 
             total_files = len(session_files)
-            sem = asyncio.Semaphore(10)
+            sem = asyncio.Semaphore(6)
 
             async def _fetch_one_session(idx: int, sf_path: str, sf_name: str):
                 async with sem:
@@ -1350,94 +1394,104 @@ def register_handlers(client):
                     except Exception as norm_err:
                         logger.debug(f"Normalization check error for {sf_name}: {norm_err}")
 
-                    temp_test_id = f"test_{user_id}_{int(time.time())}_{idx}_{uuid.uuid4().hex[:6]}"
-                    temp_test_path = os.path.join(dest_dir, f"{temp_test_id}.session")
-                    test_client = None
-                    try:
-                        shutil.copy2(sf_path, temp_test_path)
-                        api_id, api_hash = config.get_random_api_id_hash()
-                        if not api_id or not api_hash:
-                            api_id, api_hash = config.API_ID, config.API_HASH
-                        dev_prof = utils.get_device_profile(temp_test_id)
-                        login_proxy = proxy_tool.resolve_session_proxy(temp_test_id)
-                        login_kwargs = {}
-                        if login_proxy:
-                            tp = proxy_tool.build_telethon_proxy(login_proxy)
-                            if tp:
-                                login_kwargs["proxy"] = tp
-                                login_kwargs["connection"] = proxy_tool.get_connection_class(login_proxy)
-
-                        test_client = TelegramClient(
-                            temp_test_path[:-8] if temp_test_path.endswith(".session") else temp_test_path,
-                            api_id,
-                            api_hash,
-                            device_model=dev_prof["device_model"],
-                            system_version=dev_prof["system_version"],
-                            app_version=dev_prof["app_version"],
-                            lang_code=dev_prof.get("lang_code", "en"),
-                            **login_kwargs
-                        )
-                        await asyncio.wait_for(test_client.connect(), timeout=10.0)
-                        is_auth = await asyncio.wait_for(test_client.is_user_authorized(), timeout=8.0)
-                        if not is_auth:
-                            raise Exception("Session is not authorized / revoked on Telegram")
-
-                        me = await asyncio.wait_for(test_client.get_me(), timeout=8.0)
-                        if not me:
-                            raise Exception("Failed to fetch Telegram account profile")
-
-                        name = f"{me.first_name or ''} {me.last_name or ''}".strip() or "UserBot"
-                        username = me.username or ""
-                        has_phone = bool(getattr(me, "phone", None))
-                        phone_actual = f"+{me.phone}" if has_phone else None
-                        if not phone_actual or len(phone_actual) < 7:
-                            digits = "".join(c for c in os.path.splitext(sf_name)[0] if c.isdigit())
-                            phone_actual = f"+{digits}" if len(digits) >= 7 else f"+user_{me.id}"
-
-                        await test_client.disconnect()
-                        if hasattr(test_client.session, "close"):
-                            try:
-                                test_client.session.close()
-                            except Exception:
-                                pass
+                    last_err = None
+                    for attempt in range(2):
+                        temp_test_id = f"test_{user_id}_{int(time.time())}_{idx}_{attempt}_{uuid.uuid4().hex[:6]}"
+                        temp_test_path = os.path.join(dest_dir, f"{temp_test_id}.session")
                         test_client = None
+                        try:
+                            shutil.copy2(sf_path, temp_test_path)
+                            api_id, api_hash = config.get_random_api_id_hash()
+                            if not api_id or not api_hash:
+                                api_id, api_hash = config.API_ID, config.API_HASH
+                            dev_prof = utils.get_device_profile(temp_test_id)
+                            login_proxy = proxy_tool.resolve_session_proxy(temp_test_id)
+                            login_kwargs = {}
+                            if login_proxy:
+                                tp = proxy_tool.build_telethon_proxy(login_proxy)
+                                if tp:
+                                    login_kwargs["proxy"] = tp
+                                    login_kwargs["connection"] = proxy_tool.get_connection_class(login_proxy)
 
-                        return True, {
-                            "sf_name": sf_name,
-                            "dest_dir": dest_dir,
-                            "temp_test_path": temp_test_path,
-                            "phone_actual": phone_actual,
-                            "has_phone": has_phone,
-                            "name": name,
-                            "username": username,
-                            "me_id": me.id,
-                            "api_id": api_id,
-                            "api_hash": api_hash,
-                        }
-                    except Exception as sess_err:
-                        if test_client:
-                            try:
-                                await test_client.disconnect()
-                            except Exception:
-                                pass
+                            test_client = TelegramClient(
+                                temp_test_path[:-8] if temp_test_path.endswith(".session") else temp_test_path,
+                                api_id,
+                                api_hash,
+                                device_model=dev_prof["device_model"],
+                                system_version=dev_prof["system_version"],
+                                app_version=dev_prof["app_version"],
+                                lang_code=dev_prof.get("lang_code", "en"),
+                                **login_kwargs
+                            )
+                            await asyncio.wait_for(test_client.connect(), timeout=15.0)
+                            is_auth = await asyncio.wait_for(test_client.is_user_authorized(), timeout=10.0)
+                            if not is_auth:
+                                raise Exception("Session is not authorized / revoked on Telegram")
+
+                            me = await asyncio.wait_for(test_client.get_me(), timeout=10.0)
+                            if not me:
+                                raise Exception("Failed to fetch Telegram account profile")
+
+                            name = f"{me.first_name or ''} {me.last_name or ''}".strip() or "UserBot"
+                            username = me.username or ""
+                            has_phone = bool(getattr(me, "phone", None))
+                            phone_actual = f"+{me.phone}" if has_phone else None
+                            if not phone_actual or len(phone_actual) < 7:
+                                digits = "".join(c for c in os.path.splitext(sf_name)[0] if c.isdigit())
+                                phone_actual = f"+{digits}" if len(digits) >= 7 else f"+user_{me.id}"
+
+                            await test_client.disconnect()
                             if hasattr(test_client.session, "close"):
                                 try:
                                     test_client.session.close()
                                 except Exception:
                                     pass
-                        clean_err = str(sess_err)
-                        if "AuthKeyDuplicated" in clean_err:
-                            clean_err = "AuthKey duplicated across IPs"
-                        elif "unauthorized" in clean_err.lower() or "revoked" in clean_err.lower():
-                            clean_err = "Session revoked/expired"
-                        elif "timeout" in clean_err.lower():
-                            clean_err = "Connection timed out"
-                        try:
-                            if os.path.exists(temp_test_path):
-                                os.remove(temp_test_path)
-                        except Exception:
-                            pass
-                        return False, f"{sf_name}: ❌ {clean_err}"
+                            test_client = None
+
+                            return True, {
+                                "sf_name": sf_name,
+                                "dest_dir": dest_dir,
+                                "temp_test_path": temp_test_path,
+                                "phone_actual": phone_actual,
+                                "has_phone": has_phone,
+                                "name": name,
+                                "username": username,
+                                "me_id": me.id,
+                                "api_id": api_id,
+                                "api_hash": api_hash,
+                            }
+                        except Exception as sess_err:
+                            last_err = sess_err
+                            if test_client:
+                                try:
+                                    await test_client.disconnect()
+                                except Exception:
+                                    pass
+                                if hasattr(test_client.session, "close"):
+                                    try:
+                                        test_client.session.close()
+                                    except Exception:
+                                        pass
+                            try:
+                                if os.path.exists(temp_test_path):
+                                    os.remove(temp_test_path)
+                            except Exception:
+                                pass
+                            err_l = str(sess_err).lower()
+                            # Retry once on transient network/timeout errors
+                            if attempt == 0 and ("timeout" in err_l or "connection" in err_l or "reset" in err_l):
+                                await asyncio.sleep(0.5)
+                                continue
+                            break
+
+                    clean_err = str(last_err)
+                    if "AuthKeyDuplicated" in clean_err:
+                        clean_err = "AuthKey duplicated across IPs"
+                    elif "unauthorized" in clean_err.lower() or "revoked" in clean_err.lower():
+                        clean_err = "Session revoked/expired"
+                    elif "timeout" in clean_err.lower():
+                        clean_err = "Connection timed out"
+                    return False, f"{sf_name}: ❌ {clean_err}"
 
             try:
                 await prog.edit(
@@ -1455,11 +1509,38 @@ def register_handlers(client):
             import gc
             gc.collect()
 
+            seen_me_ids = set()
+            seen_phones = set()
+            dup_count = 0
             for res in fetch_results:
                 if isinstance(res, Exception):
                     failures.append(f"❌ {type(res).__name__}: {res}")
                 elif res[0]:
-                    pending_sessions.append(res[1])
+                    item = res[1]
+                    me_id = item.get("me_id")
+                    ph = item.get("phone_actual")
+                    if (me_id and me_id in seen_me_ids) or (ph and ph in seen_phones):
+                        dup_count += 1
+                        tp = item.get("temp_test_path")
+                        if tp and os.path.exists(tp):
+                            try:
+                                os.remove(tp)
+                            except Exception:
+                                pass
+                        continue
+                    if len(pending_sessions) >= remaining:
+                        tp = item.get("temp_test_path")
+                        if tp and os.path.exists(tp):
+                            try:
+                                os.remove(tp)
+                            except Exception:
+                                pass
+                        continue
+                    if me_id:
+                        seen_me_ids.add(me_id)
+                    if ph:
+                        seen_phones.add(ph)
+                    pending_sessions.append(item)
                 else:
                     failures.append(res[1])
 
@@ -1475,7 +1556,7 @@ def register_handlers(client):
                 pass
 
             if not pending_sessions:
-                summary = "<blockquote><b>» ❌ Session Fetch Failed</b>\n\n" + "\n".join(f"• {f}" for f in failures) + "</blockquote>"
+                summary = "<blockquote><b>» ❌ Session Fetch Failed</b>\n\n" + "\n".join(f"• {f}" for f in failures[:10]) + "</blockquote>"
                 try:
                     await prog.edit(summary, parse_mode="html")
                 except Exception:
@@ -1487,7 +1568,7 @@ def register_handlers(client):
             state["pending_sessions"] = pending_sessions
             state["failures"] = failures
             state["successes"] = []
-            state["total_files"] = total_files
+            state["total_files"] = len(pending_sessions)
 
             preview_lines = "\n".join(
                 f"• {it['name']} (<code>{it['phone_actual']}</code>)"
@@ -1496,7 +1577,12 @@ def register_handlers(client):
             if len(pending_sessions) > 10:
                 preview_lines += f"\n<i>...and {len(pending_sessions) - 10} more</i>"
 
-            fail_note = f"\n⚠️ <b>Invalid/Skipped :</b> {len(failures)}" if failures else ""
+            extra_notes = []
+            if dup_count:
+                extra_notes.append(f"♻️ <b>Duplicates Removed :</b> {dup_count}")
+            if failures:
+                extra_notes.append(f"⚠️ <b>Invalid/Failed :</b> {len(failures)}\n" + "\n".join(f"  - {f}" for f in failures[:4]))
+            fail_note = ("\n" + "\n".join(extra_notes)) if extra_notes else ""
             choice_text = (
                 f"<blockquote><b>» 📦 {len(pending_sessions)} Session(s) Fetched!</b>{fail_note}\n\n"
                 f"{preview_lines}\n\n"
