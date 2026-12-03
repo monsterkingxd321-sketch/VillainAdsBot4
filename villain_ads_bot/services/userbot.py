@@ -1483,11 +1483,13 @@ class UserBot:
         self._username = ""
         self.is_running = False
         self.broadcast_task: Optional[asyncio.Task] = None
+        self.autochat_task: Optional[asyncio.Task] = None
         self.watchdog_task: Optional[asyncio.Task] = None
         self.joined_vcs: Set[int] = set()
         self.tag_cooldown = {}
         self.tag_user_cooldown = {}
         self._auto_reply_counter = 0
+        self._autochat_cursor = 0
         # Timestamp of the last auto reply of THIS account (global limiter).
         self._last_reply_ts = 0.0
         self.vc_keepalive_task: Optional[asyncio.Task] = None
@@ -1568,6 +1570,8 @@ class UserBot:
             if self.is_running and self.broadcast_task is None:
                 self.broadcast_task = asyncio.create_task(self.broadcast_loop())
                 logger.info(f"Started the broadcast loop for userbot {self.session_id}.")
+            if self.is_running and getattr(self, "autochat_task", None) is None:
+                self.autochat_task = asyncio.create_task(self.autochat_loop())
 
     async def _mark_unauthorized_and_cleanup(self, reason: str = "❌ Account session expired or requires re-login."):
         """
@@ -2933,6 +2937,7 @@ class UserBot:
             
             # Launch broadcast loop
             self.broadcast_task = asyncio.create_task(self.broadcast_loop())
+            self.autochat_task = asyncio.create_task(self.autochat_loop())
             
             # Launch connection watchdog loop to keep userbot permanently active
             self.watchdog_task = asyncio.create_task(self._watchdog_loop())
@@ -3052,6 +3057,10 @@ class UserBot:
             
         if self.broadcast_task:
             self.broadcast_task.cancel()
+
+        if getattr(self, "autochat_task", None):
+            self.autochat_task.cancel()
+            self.autochat_task = None
             
         if self.vc_keepalive_task:
             self.vc_keepalive_task.cancel()
@@ -4168,13 +4177,26 @@ class UserBot:
                         pass
 
                 auto_reply_enabled = bool(current_settings.get("auto_reply") or current_settings.get("tag_reply"))
+                autochat_enabled = bool(current_settings.get("autochat_enabled", False))
+                autochat_learn = bool(current_settings.get("autochat_learn", True))
 
                 # Strictly Groups only (No DMs, No Broadcast Channels, No Channel Posts)
                 is_strictly_group = bool(event.is_group and not getattr(event, "is_channel_post", False))
                 is_outgoing = bool(getattr(event, "out", False))
                 sender_id = getattr(event, "sender_id", None)
 
-                if is_strictly_group and not is_outgoing and sender_id and auto_reply_enabled:
+                # MongoDB Auto-Learn: learn natural (trigger -> reply) pairs from group replies
+                if autochat_enabled and autochat_learn and is_strictly_group and not is_outgoing and event.is_reply and getattr(event, "raw_text", None):
+                    if sender_id and sender_id > 0 and sender_id != self.me_id:
+                        try:
+                            from villain_ads_bot.services import autochat as _autochat
+                            _rm = await event.get_reply_message()
+                            if _rm and getattr(_rm, "raw_text", None):
+                                _autochat.learn_pair(_rm.raw_text, event.raw_text)
+                        except Exception:
+                            pass
+
+                if is_strictly_group and not is_outgoing and sender_id and (auto_reply_enabled or autochat_enabled):
                     # In Telegram: Real users have positive IDs (> 0). Channels/Anonymous Admins have negative IDs (< 0).
                     # 1087968824 is GroupAnonymousBot, 777000 is Telegram Notifications
                     if sender_id > 0 and sender_id != self.me_id and sender_id not in (1087968824, 777000):
@@ -4263,7 +4285,7 @@ class UserBot:
 
                                 is_reply_target = is_explicit_mention or is_reply_to_us
 
-                if is_reply_target and auto_reply_enabled:
+                if is_reply_target and (auto_reply_enabled or autochat_enabled):
                     if not hasattr(self, "_auto_reply_lock") or self._auto_reply_lock is None:
                         self._auto_reply_lock = asyncio.Lock()
 
@@ -4314,34 +4336,43 @@ class UserBot:
                             cutoff = now - 600
                             self.tag_cooldown = {cid: ts for cid, ts in self.tag_cooldown.items() if ts > cutoff}
 
-                        DEFAULT_REPLIES = [
-                            "Hello! How can I help you? 😊",
-                            "Hey there! Thanks for reaching out. Please leave a message! 💬",
-                            "Hello, I am currently away, will get back to you soon. ✨"
-                        ]
+                        if auto_reply_enabled:
+                            DEFAULT_REPLIES = [
+                                "Hello! How can I help you? 😊",
+                                "Hey there! Thanks for reaching out. Please leave a message! 💬",
+                                "Hello, I am currently away, will get back to you soon. ✨"
+                            ]
 
-                        candidates = utils.get_auto_reply_messages(current_settings)
-                        if not candidates:
-                            candidates = DEFAULT_REPLIES
+                            candidates = utils.get_auto_reply_messages(current_settings)
+                            if not candidates:
+                                candidates = DEFAULT_REPLIES
 
-                        ar_mode = current_settings.get("auto_reply_mode", "single")
-                        
-                        # Separate reply depending upon mode (NEVER spam all messages together on a single tag!):
-                        if ar_mode == "multiple" and len(candidates) > 1:
-                            # In multiple mode: rotate round-robin across candidates so each tag gets a separate message!
-                            if not hasattr(self, "_auto_reply_counter"):
-                                self._auto_reply_counter = 0
-                            selected_reply = candidates[self._auto_reply_counter % len(candidates)]
-                            self._auto_reply_counter = (self._auto_reply_counter + 1) % len(candidates)
+                            ar_mode = current_settings.get("auto_reply_mode", "single")
+                            
+                            # Separate reply depending upon mode (NEVER spam all messages together on a single tag!):
+                            if ar_mode == "multiple" and len(candidates) > 1:
+                                # In multiple mode: rotate round-robin across candidates so each tag gets a separate message!
+                                if not hasattr(self, "_auto_reply_counter"):
+                                    self._auto_reply_counter = 0
+                                selected_reply = candidates[self._auto_reply_counter % len(candidates)]
+                                self._auto_reply_counter = (self._auto_reply_counter + 1) % len(candidates)
+                            else:
+                                # In single mode: send the single configured auto-reply message
+                                single_msg = current_settings.get("auto_reply_msg")
+                                selected_reply = single_msg if single_msg else candidates[0]
+
+                            processed_reply = antispam.vary_message(
+                                selected_reply, group_id=event.chat_id, tag=False
+                            )
+                            processed_reply = utils.normalize_text(processed_reply)
                         else:
-                            # In single mode: send the single configured auto-reply message
-                            single_msg = current_settings.get("auto_reply_msg")
-                            selected_reply = single_msg if single_msg else candidates[0]
-
-                        processed_reply = antispam.vary_message(
-                            selected_reply, group_id=event.chat_id, tag=False
-                        )
-                        processed_reply = utils.normalize_text(processed_reply)
+                            from villain_ads_bot.services import autochat as _autochat
+                            db_reply = await _autochat.find_reply(getattr(event, "raw_text", "") or "")
+                            if not db_reply:
+                                self._last_reply_ts = time.time()
+                                return
+                            processed_reply = db_reply
+                            ar_mode = "mongodb_autochat"
 
                         try:
                             # Natural human typing simulation (4.0 - 7.0s) so it feels authentic and avoids Telegram bot detection
@@ -4664,6 +4695,60 @@ class UserBot:
                 pass
 
         return stats
+
+    async def autochat_loop(self):
+        """
+        Myra-compatible MongoDB Auto-Chatting loop: periodically sends a natural
+        line from Word.WordDb round-robin across groups with humanized jitter.
+        """
+        from villain_ads_bot.services import autochat as _autochat
+        while self.is_running:
+            try:
+                sess = database.get_session(self.session_id)
+                st = (sess.get("settings") if sess else None) or self.settings or {}
+                if not st.get("autochat_enabled", False):
+                    await asyncio.sleep(15)
+                    continue
+
+                interval = max(30, int(st.get("autochat_interval", 300) or 300))
+                jittered = max(20.0, interval * random.uniform(0.65, 1.35))
+                await asyncio.sleep(jittered)
+                if not self.is_running:
+                    break
+
+                # Re-check after sleep in case user toggled it off
+                sess = database.get_session(self.session_id)
+                st = (sess.get("settings") if sess else None) or self.settings or {}
+                if not st.get("autochat_enabled", False):
+                    continue
+
+                groups = await self.get_groups()
+                if not groups:
+                    continue
+
+                idx = self._autochat_cursor % len(groups)
+                self._autochat_cursor = (self._autochat_cursor + 1) % len(groups)
+                target_chat = groups[idx]
+                line = await _autochat.random_line()
+                if not line:
+                    continue
+
+                try:
+                    async with self.client.action(target_chat, "typing"):
+                        await asyncio.sleep(random.uniform(2.0, 4.0))
+                except Exception:
+                    await asyncio.sleep(2.0)
+
+                if not self.is_running:
+                    break
+                await self.client.send_message(target_chat, line)
+            except FloodWaitError as fwe:
+                await asyncio.sleep(min(int(getattr(fwe, "seconds", 30) or 30) + 2, 180))
+            except asyncio.CancelledError:
+                break
+            except Exception as ac_err:
+                logger.debug(f"autochat_loop note ({self.session_id}): {ac_err}")
+                await asyncio.sleep(20)
 
     async def broadcast_loop(self):
         """

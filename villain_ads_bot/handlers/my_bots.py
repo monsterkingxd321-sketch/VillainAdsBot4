@@ -1918,10 +1918,12 @@ def register_handlers(client):
             return
         text = (
             "<blockquote><b>» ✨ Extra Features (All Userbots)</b>\n\n"
-            "• <b>📢 Create & Link Profile Channel :</b> Create a public channel on every running userbot, auto-assign a public link (or use your custom links), attach it to each account's profile, and optionally copy messages from any source channel!</blockquote>"
+            "• <b>📢 Create & Link Profile Channel :</b> Create public channels on all running bots, assign public links, link to profiles, and copy messages.\n"
+            "• <b>💬 Auto-Chatting (MongoDB) :</b> Keep groups alive automatically using your shared <code>Word.WordDb</code> MongoDB brain + auto-learn!</blockquote>"
         )
         buttons = [
             [utils.styled_button("📢 Create & Link Profile Channel", "all_slots_extra_create_chan", style="success")],
+            [utils.styled_button("💬 Auto-Chatting (MongoDB)", "all_slots_autochat_menu", style="primary")],
             [utils.styled_button("🔙 Back To All Slots", "menu_all_slots", style="danger")],
         ]
         try:
@@ -1992,10 +1994,12 @@ def register_handlers(client):
             return
         text = (
             f"<blockquote><b>» ✨ Extra Features ({phone})</b>\n\n"
-            "• <b>📢 Create & Link Profile Channel :</b> Create a public channel, assign a public link (or auto-generate), attach it to this account's profile, and optionally copy messages from any source channel!</blockquote>"
+            "• <b>📢 Create & Link Profile Channel :</b> Create a public channel, assign a public link, attach to profile, and copy messages.\n"
+            "• <b>💬 Auto-Chatting (MongoDB) :</b> Natural time-to-time group chatting & smart replies via shared <code>Word.WordDb</code> MongoDB!</blockquote>"
         )
         buttons = [
             [utils.styled_button("📢 Create & Link Profile Channel", f"extra_create_chan_{phone}", style="success")],
+            [utils.styled_button("💬 Auto-Chatting (MongoDB)", f"extra_autochat_menu_{phone}", style="primary")],
             [utils.styled_button("🔙 Back To Dashboard", f"select_bot_{phone}", style="danger")],
         ]
         try:
@@ -2056,6 +2060,163 @@ def register_handlers(client):
             return
         user_id = _admin_impersonation.get(event.sender_id, event.sender_id)
         await _execute_single_create_profile_channel(event, user_id, phone, st, source_link=None)
+
+    # ==================== 💬 AUTO-CHATTING (MONGODB) MENUS ====================
+    @client.on(events.CallbackQuery(pattern="^all_slots_autochat_menu$"))
+    async def all_slots_autochat_menu_callback(event):
+        sessions = get_effective_sessions(event.sender_id)
+        if not sessions:
+            await event.answer("⚠️ No userbot slots found.", alert=True)
+            return
+        from villain_ads_bot.services import autochat as _autochat
+        any_on = any(s.get("settings", {}).get("autochat_enabled", False) for s in sessions)
+        any_learn = any(s.get("settings", {}).get("autochat_learn", True) for s in sessions)
+        sample_int = int(sessions[0].get("settings", {}).get("autochat_interval", 300) or 300)
+        word_cnt = await _autochat.get_word_count()
+
+        st_lbl = "🟢 ON" if any_on else "🔴 OFF"
+        lrn_lbl = "🟢 ON" if any_learn else "🔴 OFF"
+        text = (
+            f"<blockquote><b>» 💬 MongoDB Auto-Chatting (All Slots)</b>\n\n"
+            f"• <b>Status :</b> {st_lbl}\n"
+            f"• <b>Interval :</b> <code>{sample_int}s</code> (~{max(1, sample_int // 60)}m)\n"
+            f"• <b>Auto-Learn From Groups :</b> {lrn_lbl}\n"
+            f"• <b>MongoDB Brain (Word.WordDb) :</b> <code>{word_cnt:,}</code> replies</blockquote>"
+        )
+        buttons = [
+            [
+                utils.styled_button(f"💬 Auto-Chat: {st_lbl}", "all_slots_tgl_autochat", style="success" if any_on else "primary"),
+                utils.styled_button(f"🧠 Auto-Learn: {lrn_lbl}", "all_slots_tgl_ac_learn", style="primary"),
+            ],
+            [
+                utils.styled_button("1m", "all_slots_ac_int_60", style="primary"),
+                utils.styled_button("3m", "all_slots_ac_int_180", style="primary"),
+                utils.styled_button("5m", "all_slots_ac_int_300", style="primary"),
+                utils.styled_button("10m", "all_slots_ac_int_600", style="primary"),
+                utils.styled_button("30m", "all_slots_ac_int_1800", style="primary"),
+            ],
+            [utils.styled_button("🔙 Back To Extra Features", "all_slots_extra_features", style="danger")],
+        ]
+        try:
+            await event.edit(text, buttons=buttons, parse_mode="html")
+        except Exception:
+            await event.respond(text, buttons=buttons, parse_mode="html")
+
+    @client.on(events.CallbackQuery(pattern="^all_slots_tgl_autochat$"))
+    async def all_slots_tgl_autochat_callback(event):
+        sessions = get_effective_sessions(event.sender_id)
+        any_on = any(s.get("settings", {}).get("autochat_enabled", False) for s in sessions)
+        new_val = not any_on
+        for s in sessions:
+            s.setdefault("settings", {})["autochat_enabled"] = new_val
+            database.save_session(s)
+            userbot_manager.reload_bot_settings(s.get("phone", ""))
+        await event.answer(f"💬 Auto-Chatting {'Enabled' if new_val else 'Disabled'} for all!")
+        await all_slots_autochat_menu_callback(event)
+
+    @client.on(events.CallbackQuery(pattern="^all_slots_tgl_ac_learn$"))
+    async def all_slots_tgl_ac_learn_callback(event):
+        sessions = get_effective_sessions(event.sender_id)
+        any_on = any(s.get("settings", {}).get("autochat_learn", True) for s in sessions)
+        new_val = not any_on
+        for s in sessions:
+            s.setdefault("settings", {})["autochat_learn"] = new_val
+            database.save_session(s)
+            userbot_manager.reload_bot_settings(s.get("phone", ""))
+        await event.answer(f"🧠 Auto-Learn {'Enabled' if new_val else 'Disabled'} for all!")
+        await all_slots_autochat_menu_callback(event)
+
+    @client.on(events.CallbackQuery(pattern=r"^all_slots_ac_int_(\d+)$"))
+    async def all_slots_ac_int_callback(event):
+        secs = int(event.pattern_match.group(1))
+        sessions = get_effective_sessions(event.sender_id)
+        for s in sessions:
+            s.setdefault("settings", {})["autochat_interval"] = secs
+            database.save_session(s)
+            userbot_manager.reload_bot_settings(s.get("phone", ""))
+        await event.answer(f"⏱️ Auto-Chat interval set to {secs}s for all!")
+        await all_slots_autochat_menu_callback(event)
+
+    @client.on(events.CallbackQuery(pattern=r"^extra_autochat_menu_(.+)$"))
+    async def extra_autochat_menu_callback(event):
+        phone = event.pattern_match.group(1)
+        sess = database.get_session(phone)
+        if not sess:
+            await event.answer("⚠️ Session not found.", alert=True)
+            return
+        from villain_ads_bot.services import autochat as _autochat
+        st = sess.get("settings", {})
+        is_on = bool(st.get("autochat_enabled", False))
+        learn_on = bool(st.get("autochat_learn", True))
+        cur_int = int(st.get("autochat_interval", 300) or 300)
+        word_cnt = await _autochat.get_word_count()
+
+        st_lbl = "🟢 ON" if is_on else "🔴 OFF"
+        lrn_lbl = "🟢 ON" if learn_on else "🔴 OFF"
+        text = (
+            f"<blockquote><b>» 💬 MongoDB Auto-Chatting ({phone})</b>\n\n"
+            f"• <b>Status :</b> {st_lbl}\n"
+            f"• <b>Interval :</b> <code>{cur_int}s</code> (~{max(1, cur_int // 60)}m)\n"
+            f"• <b>Auto-Learn From Groups :</b> {lrn_lbl}\n"
+            f"• <b>MongoDB Brain (Word.WordDb) :</b> <code>{word_cnt:,}</code> replies</blockquote>"
+        )
+        buttons = [
+            [
+                utils.styled_button(f"💬 Auto-Chat: {st_lbl}", f"extra_tgl_autochat_{phone}", style="success" if is_on else "primary"),
+                utils.styled_button(f"🧠 Auto-Learn: {lrn_lbl}", f"extra_tgl_ac_learn_{phone}", style="primary"),
+            ],
+            [
+                utils.styled_button("1m", f"extra_ac_int_{phone}_60", style="primary"),
+                utils.styled_button("3m", f"extra_ac_int_{phone}_180", style="primary"),
+                utils.styled_button("5m", f"extra_ac_int_{phone}_300", style="primary"),
+                utils.styled_button("10m", f"extra_ac_int_{phone}_600", style="primary"),
+                utils.styled_button("30m", f"extra_ac_int_{phone}_1800", style="primary"),
+            ],
+            [utils.styled_button("🔙 Back To Extra Features", f"extra_features_{phone}", style="danger")],
+        ]
+        try:
+            await event.edit(text, buttons=buttons, parse_mode="html")
+        except Exception:
+            await event.respond(text, buttons=buttons, parse_mode="html")
+
+    @client.on(events.CallbackQuery(pattern=r"^extra_tgl_autochat_(.+)$"))
+    async def extra_tgl_autochat_callback(event):
+        phone = event.pattern_match.group(1)
+        sess = database.get_session(phone)
+        if not sess:
+            return
+        cur = bool(sess.get("settings", {}).get("autochat_enabled", False))
+        sess.setdefault("settings", {})["autochat_enabled"] = not cur
+        database.save_session(sess)
+        userbot_manager.reload_bot_settings(phone)
+        await event.answer(f"💬 Auto-Chatting {'Enabled' if not cur else 'Disabled'}!")
+        await extra_autochat_menu_callback(event)
+
+    @client.on(events.CallbackQuery(pattern=r"^extra_tgl_ac_learn_(.+)$"))
+    async def extra_tgl_ac_learn_callback(event):
+        phone = event.pattern_match.group(1)
+        sess = database.get_session(phone)
+        if not sess:
+            return
+        cur = bool(sess.get("settings", {}).get("autochat_learn", True))
+        sess.setdefault("settings", {})["autochat_learn"] = not cur
+        database.save_session(sess)
+        userbot_manager.reload_bot_settings(phone)
+        await event.answer(f"🧠 Auto-Learn {'Enabled' if not cur else 'Disabled'}!")
+        await extra_autochat_menu_callback(event)
+
+    @client.on(events.CallbackQuery(pattern=r"^extra_ac_int_(.+)_(\d+)$"))
+    async def extra_ac_int_callback(event):
+        phone = event.pattern_match.group(1)
+        secs = int(event.pattern_match.group(2))
+        sess = database.get_session(phone)
+        if not sess:
+            return
+        sess.setdefault("settings", {})["autochat_interval"] = secs
+        database.save_session(sess)
+        userbot_manager.reload_bot_settings(phone)
+        await event.answer(f"⏱️ Auto-Chat interval set to {secs}s!")
+        await extra_autochat_menu_callback(event)
 
     @client.on(events.CallbackQuery(pattern="^all_slots_help$"))
     async def all_slots_help_callback(event):
