@@ -939,9 +939,11 @@ def _flood_wait_seconds(exc) -> int:
     return 0
 
 
-async def join_channel_detailed(client: TelegramClient, ch: str) -> tuple:
+async def join_channel_detailed(client: TelegramClient, ch: str, extract_addlist: bool = False) -> tuple:
     """
     Attempts to join a single channel or group by invite link or username.
+    When extract_addlist=True and `ch` is an addlist folder link, joins the chats
+    and immediately removes the folder while keeping all joined groups.
     Returns (success: bool, reason: str).
     """
     from telethon.tl.functions.channels import JoinChannelRequest
@@ -977,12 +979,30 @@ async def join_channel_detailed(client: TelegramClient, ch: str) -> tuple:
             re.IGNORECASE,
         )
         if addlist_match:
-            from telethon.tl.functions.chatlists import CheckChatlistInviteRequest, JoinChatlistInviteRequest
+            from telethon.tl.functions.chatlists import (
+                CheckChatlistInviteRequest,
+                JoinChatlistInviteRequest,
+                LeaveChatlistRequest,
+            )
             from telethon.tl.types.chatlists import ChatlistInvite, ChatlistInviteAlready
             from telethon.tl.types import (
                 PeerChannel, PeerChat, PeerUser,
                 InputPeerChannel, InputPeerChat, InputPeerUser,
+                InputChatlistDialogFilter,
             )
+
+            async def _delete_folder_keep_chats(fid: int) -> bool:
+                if not fid:
+                    return False
+                try:
+                    await asyncio.wait_for(
+                        client(LeaveChatlistRequest(chatlist=InputChatlistDialogFilter(filter_id=fid), peers=[])),
+                        timeout=15.0,
+                    )
+                    return True
+                except Exception as lf_err:
+                    logger.warning(f"Could not delete folder {fid} while keeping chats: {lf_err}")
+                    return False
 
             slug = addlist_match.group(1).strip()
             invite_res = await asyncio.wait_for(
@@ -990,9 +1010,15 @@ async def join_channel_detailed(client: TelegramClient, ch: str) -> tuple:
                 timeout=20.0,
             )
 
+            already_filter_id = None
             if isinstance(invite_res, ChatlistInviteAlready):
+                already_filter_id = getattr(invite_res, "filter_id", None)
                 raw_peers = list(getattr(invite_res, "missing_peers", None) or [])
                 if not raw_peers:
+                    if extract_addlist and already_filter_id:
+                        removed = await _delete_folder_keep_chats(already_filter_id)
+                        if removed:
+                            return True, "Extracted groups & deleted folder"
                     return True, "Already joined all chats in addlist"
             elif isinstance(invite_res, ChatlistInvite):
                 raw_peers = list(getattr(invite_res, "peers", None) or [])
@@ -1024,10 +1050,33 @@ async def join_channel_detailed(client: TelegramClient, ch: str) -> tuple:
                 return False, "No joinable chats found in addlist"
 
             try:
-                await asyncio.wait_for(
+                upd_res = await asyncio.wait_for(
                     client(JoinChatlistInviteRequest(slug=slug, peers=input_peers)),
                     timeout=25.0,
                 )
+                if extract_addlist:
+                    fid = already_filter_id
+                    if not fid:
+                        for upd in (getattr(upd_res, "updates", None) or []):
+                            if type(upd).__name__ == "UpdateDialogFilter" and getattr(upd, "id", None):
+                                fid = upd.id
+                                break
+                    if not fid:
+                        try:
+                            recheck = await asyncio.wait_for(
+                                client(CheckChatlistInviteRequest(slug=slug)),
+                                timeout=15.0,
+                            )
+                            if isinstance(recheck, ChatlistInviteAlready):
+                                fid = getattr(recheck, "filter_id", None)
+                        except Exception:
+                            pass
+                    removed = await _delete_folder_keep_chats(fid) if fid else False
+                    logger.info(f"Extracted addlist {slug} ({len(input_peers)} chats, folder_removed={removed})")
+                    return True, (
+                        f"Extracted {len(input_peers)} chats & deleted folder"
+                        if removed else f"Joined {len(input_peers)} chats from addlist"
+                    )
                 logger.info(f"Successfully joined addlist {slug} ({len(input_peers)} chats)")
                 return True, f"Joined addlist ({len(input_peers)} chats)"
             except Exception as e_addlist:

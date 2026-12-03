@@ -29,7 +29,7 @@ def _flood_seconds(exc) -> int:
 
 
 async def join_many(client, links, progress_msg=None, delay: float = DEFAULT_DELAY,
-                    progress_callback=None) -> dict:
+                    progress_callback=None, extract_addlist: bool = False) -> dict:
     """
     Joins every link in `links` sequentially.
     """
@@ -48,7 +48,10 @@ async def join_many(client, links, progress_msg=None, delay: float = DEFAULT_DEL
         remaining = total - index + 1
         join_timeout = 90.0 if "addlist" in str(link).lower() else 35.0
         try:
-            ok, reason = await asyncio.wait_for(join_channel_detailed(client, link), timeout=join_timeout)
+            ok, reason = await asyncio.wait_for(
+                join_channel_detailed(client, link, extract_addlist=extract_addlist),
+                timeout=join_timeout,
+            )
             if ok:
                 joined += 1
             else:
