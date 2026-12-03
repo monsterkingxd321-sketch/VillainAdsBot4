@@ -1379,39 +1379,81 @@ def register_handlers(client):
                 except Exception as stop_err:
                     logger.warning(f"Error stopping userbot {phone} prior to re-login: {stop_err}")
             
-            # Initialize temporary client using in-memory StringSession to prevent ANY SQLite file locks
-            api_id, api_hash = config.get_random_api_id_hash()
+            # Build candidate API pairs (newest admin-added first, then older admin, then .env fallback)
+            admin_pairs = list(reversed(config.get_admin_api_pairs()))
+            all_pairs = list(admin_pairs)
+            for p in config.get_all_api_pairs(include_env=True):
+                if p not in all_pairs:
+                    all_pairs.append(p)
+            if not all_pairs:
+                all_pairs = [(config.API_ID, config.API_HASH)]
+
+            from telethon.network.connection import ConnectionTcpObfuscated
             dev_prof = utils.get_device_profile(phone)
-            # The login runs through a FRESH proxy (see above).
             login_proxy = proxy_tool.resolve_session_proxy(phone)
-            login_kwargs = {}
+            base_kwargs = {}
             if login_proxy:
                 tp = proxy_tool.build_telethon_proxy(login_proxy)
                 if tp:
-                    login_kwargs["proxy"] = tp
-                    login_kwargs["connection"] = proxy_tool.get_connection_class(login_proxy)
-            temp_client = TelegramClient(
-                StringSession(), 
-                api_id, 
-                api_hash,
-                device_model=dev_prof["device_model"],
-                system_version=dev_prof["system_version"],
-                app_version=dev_prof["app_version"],
-                lang_code=dev_prof.get("lang_code", "en"),
-                **login_kwargs
-            )
+                    base_kwargs["proxy"] = tp
+                    base_kwargs["connection"] = proxy_tool.get_connection_class(login_proxy)
+            if "connection" not in base_kwargs:
+                base_kwargs["connection"] = ConnectionTcpObfuscated
+
             state["phone"] = phone
-            state["client"] = temp_client
             state["session_path"] = session_path
-            
+
+            sent_code = None
+            temp_client = None
+            last_err = None
+
             try:
-                await temp_client.connect()
-                sent_code = await temp_client.send_code_request(phone)
+                for api_id, api_hash in all_pairs:
+                    if not api_id or not api_hash:
+                        continue
+                    cand_client = TelegramClient(
+                        StringSession(),
+                        api_id,
+                        api_hash,
+                        connection_retries=3,
+                        retry_delay=1,
+                        timeout=15,
+                        device_model=dev_prof["device_model"],
+                        system_version=dev_prof["system_version"],
+                        app_version=dev_prof["app_version"],
+                        lang_code=dev_prof.get("lang_code", "en"),
+                        **base_kwargs
+                    )
+                    try:
+                        await asyncio.wait_for(cand_client.connect(), timeout=15.0)
+                        sent_code = await asyncio.wait_for(cand_client.send_code_request(phone), timeout=15.0)
+                        temp_client = cand_client
+                        break
+                    except (ApiIdInvalidError, ApiIdPublishedFloodError, SendCodeUnavailableError) as api_err:
+                        last_err = api_err
+                        logger.warning(f"API {api_id} failed send_code_request for {phone} ({type(api_err).__name__}), trying next...")
+                        try:
+                            await cand_client.disconnect()
+                        except Exception:
+                            pass
+                        continue
+                    except Exception:
+                        try:
+                            await cand_client.disconnect()
+                        except Exception:
+                            pass
+                        raise
+
+                if sent_code is None or temp_client is None:
+                    raise last_err or ApiIdInvalidError(None)
+
+                state["client"] = temp_client
                 state["phone_code_hash"] = sent_code.phone_code_hash
                 state["code_sent_at"] = time.time()
                 state["timeout"] = getattr(sent_code, "timeout", 60) or 60
                 state["step"] = "WAITING_FOR_OTP"
-                
+
+                logger.info(f"OTP sent to {phone} via type={type(getattr(sent_code, 'type', None)).__name__} using API {temp_client.api_id}")
                 buttons = [
                     [
                         utils.styled_button("🔄 Resend Otp", "resend_otp_action", style="primary"),
@@ -1462,6 +1504,23 @@ def register_handlers(client):
                     f"The phone number <code>{phone}</code> is invalid on Telegram. Please include the country code.</blockquote>"
                 )
                 await event.reply(inv_num_msg, buttons=buttons, parse_mode="html")
+                await clean_login_state(user_id)
+            except SendCodeUnavailableError:
+                buttons = [
+                    [
+                        utils.styled_button("📁 Upload .session / .zip", "menu_add_bot", style="success"),
+                        utils.styled_button("🔙 Cancel", "cancel_login", style="danger")
+                    ]
+                ]
+                await event.reply(
+                    "<blockquote><b>» ⚠️ Telegram Refused Sending OTP</b>\n\n"
+                    "Telegram blocked SMS/Code delivery for this number from the server IP (<code>SendCodeUnavailableError</code>).\n\n"
+                    "💡 <b>Solutions :</b>\n"
+                    "1. Make sure this number is already logged in on the <b>Telegram App</b> (so code arrives in-app).\n"
+                    "2. Add a working <b>SOCKS5/Residential Proxy</b> or login by uploading a <code>.session</code> / <code>.zip</code> file instead!</blockquote>",
+                    buttons=buttons,
+                    parse_mode="html"
+                )
                 await clean_login_state(user_id)
             except (ApiIdInvalidError, ApiIdPublishedFloodError):
                 buttons = [[utils.styled_button("🔙 Cancel", "cancel_login", style="danger")]]
