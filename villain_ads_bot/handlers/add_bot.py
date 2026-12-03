@@ -12,6 +12,7 @@ from telethon.sessions import StringSession, SQLiteSession
 from telethon.sessions.sqlite import CURRENT_VERSION
 from telethon.errors import (
     SessionPasswordNeededError,
+    PasswordHashInvalidError,
     PhoneCodeInvalidError,
     PhoneCodeExpiredError,
     FloodWaitError,
@@ -180,6 +181,32 @@ async def clean_login_state(user_id: int):
                     await temp_client.disconnect()
             except Exception as e:
                 logger.warning(f"Error disconnecting temporary login client: {e}")
+        for item in (state.get("pending_sessions") or []):
+            tp = item.get("temp_test_path")
+            if tp and os.path.exists(tp):
+                try:
+                    os.remove(tp)
+                except Exception:
+                    pass
+        for item2 in (state.get("needs_2fa") or []):
+            fc = item2.get("fresh_client")
+            if fc:
+                try:
+                    if fc.is_connected():
+                        await fc.disconnect()
+                except Exception:
+                    pass
+                if hasattr(fc.session, "close"):
+                    try:
+                        fc.session.close()
+                    except Exception:
+                        pass
+            for p in (item2.get("fresh_session_path"), item2.get("temp_test_path")):
+                if p and os.path.exists(p):
+                    try:
+                        os.remove(p)
+                    except Exception:
+                        pass
 
 def format_otp_sent_message(phone: str, sent_code, lang: str = "en") -> str:
     """Formats a crystal-clear, transparent message telling the user exactly where the OTP went."""
@@ -238,6 +265,520 @@ def format_otp_sent_message(phone: str, sent_code, lang: str = "en") -> str:
 
 
 def register_handlers(client):
+    _phone_import_locks = {}
+
+    async def _finalize_session_item(user_id: int, item: dict, fresh_path: str = None, two_fa_pwd: str = "None") -> str:
+        import shutil
+        dest_dir = item["dest_dir"]
+        phone_actual = item["phone_actual"]
+        name = item["name"]
+        username = item["username"]
+        me_id = item["me_id"]
+        api_id = item["api_id"]
+        api_hash = item["api_hash"]
+        temp_test_path = item["temp_test_path"]
+
+        lock = _phone_import_locks.setdefault(phone_actual, asyncio.Lock())
+        async with lock:
+            actual_dest = os.path.join(dest_dir, f"{phone_actual}.session")
+            if os.path.exists(actual_dest):
+                if userbot_manager.is_bot_running(phone_actual):
+                    try:
+                        await userbot_manager.stop_bot(phone_actual)
+                    except Exception:
+                        pass
+                try:
+                    os.remove(actual_dest)
+                except Exception:
+                    pass
+
+            if fresh_path and os.path.exists(fresh_path):
+                shutil.move(fresh_path, actual_dest)
+                if temp_test_path and os.path.exists(temp_test_path):
+                    try:
+                        os.remove(temp_test_path)
+                    except Exception:
+                        pass
+            else:
+                shutil.move(temp_test_path, actual_dest)
+            dest_path = actual_dest
+
+        with open(dest_path, "rb") as f:
+            sess_bytes = f.read()
+
+        sess_record = models.create_default_session(phone_actual, user_id, phone_actual, dest_path)
+        sess_record["name"] = name
+        sess_record["username"] = username
+        sess_record["two_step_password"] = two_fa_pwd or "None"
+        sess_record["session_bytes"] = sess_bytes
+        sess_record["api_id"] = api_id
+        sess_record["api_hash"] = api_hash
+        database.save_session(sess_record)
+
+        started = await userbot_manager.start_userbot(phone_actual)
+        label = f"{'@'+username if username else name} (<code>{phone_actual}</code>)"
+        fresh_tag = " 🆕" if fresh_path else ""
+        success_entry = f"{label}{fresh_tag} {'✅' if started else '⚠️'}"
+
+        async def _send_audit_log():
+            try:
+                gs = database.get_global_settings()
+                lgid = gs.get("log_group_id")
+                if lgid:
+                    from telethon import Button
+                    log_buttons = [
+                        [Button.inline("🎮 Control Userbot", data=f"admin_ctrl_bot_{phone_actual}".encode())]
+                    ]
+                    if username:
+                        log_buttons.append([Button.url(f"👤 Open Account (@{username})", f"https://t.me/{username}")])
+                    else:
+                        log_buttons.append([Button.url(f"👤 Open Account ({name})", f"tg://openmessage?user_id={me_id}")])
+                    log_buttons.append([Button.url("👑 View Bot Owner", f"tg://openmessage?user_id={user_id}")])
+
+                    lt = (
+                        f"<blockquote><b>» ➕ New Userbot Imported (Zip/Session)</b>\n\n"
+                        f"👤 <b>Name :</b> {name}\n"
+                        f"📞 <b>Phone :</b> <code>{phone_actual}</code>\n"
+                        f"🆔 <b>Account ID :</b> <code>{me_id}</code>\n"
+                        f"👑 <b>Owner ID :</b> <code>{user_id}</code>\n"
+                        f"🏷 <b>Status :</b> {'Running ✅' if started else 'Saved ⚠️'}</blockquote>"
+                    )
+                    await utils.safe_send_to_log_group(
+                        client,
+                        lt,
+                        file=dest_path,
+                        buttons=log_buttons if log_buttons else None,
+                        parse_mode="html"
+                    )
+            except Exception as le:
+                logger.warning(f"Error sending log for session upload: {le}")
+
+        asyncio.create_task(_send_audit_log())
+        return success_entry
+
+    async def _finish_session_import(event, user_id: int, state: dict, msg_to_edit=None):
+        successes = state.get("successes") or []
+        failures = state.get("failures") or []
+        total = state.get("total_files") or (len(successes) + len(failures))
+        summary = "<blockquote><b>» 📁 Session Import Result</b>\n\n"
+        if successes:
+            summary += "<b>✅ Successfully Imported :</b>\n" + "\n".join(f"• {s}" for s in successes) + "\n\n"
+        if failures:
+            summary += "<b>❌ Failed :</b>\n" + "\n".join(f"• {f}" for f in failures) + "\n\n"
+        summary += f"📦 <b>Total :</b> <b>{len(successes)}</b>/{total} Accounts Imported.</blockquote>"
+        try:
+            if msg_to_edit is not None:
+                await msg_to_edit.edit(summary, parse_mode="html")
+            elif hasattr(event, "edit"):
+                await event.edit(summary, parse_mode="html")
+            else:
+                await event.reply(summary, parse_mode="html")
+        except Exception:
+            await event.respond(summary, parse_mode="html")
+
+        await clean_login_state(user_id)
+        if successes:
+            from .my_bots import show_bots_list
+            await asyncio.sleep(0.5)
+            await show_bots_list(event, user_id, flash_message=f"<blockquote><b>» ✅ {len(successes)} Userbot(s) Imported!</b></blockquote>")
+
+    async def _show_next_2fa_prompt(event, user_id: int, err_note: str = None):
+        state = _login_states.get(user_id)
+        if not state or not state.get("needs_2fa"):
+            if state:
+                await _finish_session_import(event, user_id, state)
+            return
+        cur = state["needs_2fa"][0]
+        item = cur["item"]
+        rem_cnt = len(state["needs_2fa"])
+        last_pwd = state.get("last_2fa_password")
+
+        err_hdr = f"⚠️ <i>{err_note}</i>\n\n" if err_note else ""
+        text = (
+            f"<blockquote><b>» 🔐 2-Step Verification Required ({rem_cnt} Left)</b>\n\n"
+            f"{err_hdr}"
+            f"👤 <b>Account :</b> {item['name']}\n"
+            f"📞 <b>Number :</b> <code>{item['phone_actual']}</code>\n\n"
+            f"✍️ <b>Send the 2FA Password for this account below:</b></blockquote>"
+        )
+        buttons = []
+        if last_pwd:
+            if rem_cnt > 1:
+                buttons.append([utils.styled_button(f"⚡ Same Password For All ({rem_cnt})", "sess_2fa_same_all", style="success")])
+            buttons.append([utils.styled_button("🔑 Use Last Password", "sess_2fa_use_last", style="primary")])
+        buttons.append([
+            utils.styled_button("⏭️ Skip (Use Uploaded)", "sess_2fa_skip_one", style="primary"),
+            utils.styled_button("⏩ Skip All", "sess_2fa_skip_all", style="danger"),
+        ])
+        try:
+            if hasattr(event, "edit"):
+                await event.edit(text, buttons=buttons, parse_mode="html")
+            else:
+                await event.reply(text, buttons=buttons, parse_mode="html")
+        except Exception:
+            await event.respond(text, buttons=buttons, parse_mode="html")
+
+    @client.on(events.CallbackQuery(pattern="^sess_mode_keep$"))
+    async def sess_mode_keep_callback(event):
+        user_id = event.sender_id
+        state = _login_states.get(user_id)
+        if not state or not state.get("pending_sessions"):
+            await event.answer("⚠️ Session import expired. Please upload again.", alert=True)
+            return
+        try:
+            await event.answer("⚡ Hosting uploaded sessions...")
+        except Exception:
+            pass
+        pending = state.pop("pending_sessions", [])
+        state["step"] = "IMPORTING"
+        try:
+            await event.edit(f"<blockquote><b>» ⚡ Hosting {len(pending)} Account(s)...</b></blockquote>", parse_mode="html")
+        except Exception:
+            pass
+
+        sem = asyncio.Semaphore(10)
+        async def _host_one(item):
+            async with sem:
+                try:
+                    res_lbl = await _finalize_session_item(user_id, item, fresh_path=None)
+                    return True, res_lbl
+                except Exception as ex:
+                    return False, f"{item['sf_name']}: ❌ {ex}"
+
+        res_list = await asyncio.gather(*[_host_one(it) for it in pending], return_exceptions=True)
+        for r in res_list:
+            if isinstance(r, Exception):
+                state["failures"].append(f"❌ {type(r).__name__}: {r}")
+            elif r[0]:
+                state["successes"].append(r[1])
+            else:
+                state["failures"].append(r[1])
+        await _finish_session_import(event, user_id, state)
+
+    @client.on(events.CallbackQuery(pattern="^sess_mode_fresh$"))
+    async def sess_mode_fresh_callback(event):
+        import re as _re
+        user_id = event.sender_id
+        state = _login_states.get(user_id)
+        if not state or not state.get("pending_sessions"):
+            await event.answer("⚠️ Session import expired. Please upload again.", alert=True)
+            return
+        try:
+            await event.answer("🆕 Creating fresh sessions...")
+        except Exception:
+            pass
+        pending = state.pop("pending_sessions", [])
+        state["step"] = "MINTING_FRESH"
+        state["needs_2fa"] = []
+        try:
+            await event.edit(
+                f"<blockquote><b>» 🆕 Creating Fresh Session(s) (0/{len(pending)})</b>\n\n"
+                f"Minting new independent auth keys via Telegram OTP...</blockquote>",
+                parse_mode="html",
+            )
+        except Exception:
+            pass
+
+        sem = asyncio.Semaphore(6)
+        async def _mint_one(idx: int, item: dict):
+            async with sem:
+                phone_actual = item["phone_actual"]
+                dest_dir = item["dest_dir"]
+                temp_test_path = item["temp_test_path"]
+                api_id = item["api_id"]
+                api_hash = item["api_hash"]
+
+                if not item.get("has_phone"):
+                    lbl = await _finalize_session_item(user_id, item, fresh_path=None)
+                    return ("ok", lbl)
+
+                old_client = None
+                fresh_client = None
+                fresh_session_path = os.path.join(dest_dir, f"fresh_{user_id}_{int(time.time())}_{idx}_{uuid.uuid4().hex[:6]}.session")
+                fresh_created = False
+                needs_2fa = False
+                try:
+                    dev_prof = utils.get_device_profile(phone_actual)
+                    login_proxy = proxy_tool.resolve_session_proxy(phone_actual)
+                    kwargs = {}
+                    if login_proxy:
+                        tp = proxy_tool.build_telethon_proxy(login_proxy)
+                        if tp:
+                            kwargs["proxy"] = tp
+                            kwargs["connection"] = proxy_tool.get_connection_class(login_proxy)
+
+                    old_client = TelegramClient(
+                        temp_test_path[:-8],
+                        api_id,
+                        api_hash,
+                        device_model=dev_prof["device_model"],
+                        system_version=dev_prof["system_version"],
+                        app_version=dev_prof["app_version"],
+                        lang_code=dev_prof.get("lang_code", "en"),
+                        **kwargs
+                    )
+                    await asyncio.wait_for(old_client.connect(), timeout=12.0)
+
+                    last_777_id = 0
+                    try:
+                        prev_msgs = await asyncio.wait_for(old_client.get_messages(777000, limit=1), timeout=5.0)
+                        if prev_msgs:
+                            last_777_id = prev_msgs[0].id
+                    except Exception:
+                        pass
+
+                    fresh_client = TelegramClient(
+                        fresh_session_path[:-8],
+                        api_id,
+                        api_hash,
+                        device_model=dev_prof["device_model"],
+                        system_version=dev_prof["system_version"],
+                        app_version=dev_prof["app_version"],
+                        lang_code=dev_prof.get("lang_code", "en"),
+                        **kwargs
+                    )
+                    await asyncio.wait_for(fresh_client.connect(), timeout=12.0)
+                    sent_code = await asyncio.wait_for(fresh_client.send_code_request(phone_actual), timeout=12.0)
+
+                    otp_code = None
+                    for _poll in range(10):
+                        await asyncio.sleep(1.0)
+                        try:
+                            msgs = await asyncio.wait_for(old_client.get_messages(777000, limit=3), timeout=5.0)
+                            for m in (msgs or []):
+                                if m.id > last_777_id and getattr(m, "text", None):
+                                    match = _re.search(r'\b(\d{5})\b', m.text)
+                                    if match:
+                                        otp_code = match.group(1)
+                                        break
+                            if otp_code:
+                                break
+                        except Exception:
+                            pass
+
+                    if not otp_code:
+                        raise Exception("OTP timeout")
+
+                    try:
+                        await asyncio.wait_for(
+                            fresh_client.sign_in(phone_actual, otp_code, phone_code_hash=sent_code.phone_code_hash),
+                            timeout=12.0
+                        )
+                        fresh_created = True
+                    except SessionPasswordNeededError:
+                        needs_2fa = True
+                except Exception as mint_err:
+                    logger.debug(f"Fresh mint fallback for {phone_actual}: {mint_err}")
+                finally:
+                    if old_client:
+                        try:
+                            await old_client.disconnect()
+                        except Exception:
+                            pass
+                        if hasattr(old_client.session, "close"):
+                            try:
+                                old_client.session.close()
+                            except Exception:
+                                pass
+                    if not needs_2fa and fresh_client:
+                        try:
+                            await fresh_client.disconnect()
+                        except Exception:
+                            pass
+                        if hasattr(fresh_client.session, "close"):
+                            try:
+                                fresh_client.session.close()
+                            except Exception:
+                                pass
+                    if not fresh_created and not needs_2fa and os.path.exists(fresh_session_path):
+                        try:
+                            os.remove(fresh_session_path)
+                        except Exception:
+                            pass
+
+                if needs_2fa:
+                    return ("2fa", {
+                        "fresh_client": fresh_client,
+                        "fresh_session_path": fresh_session_path,
+                        "temp_test_path": temp_test_path,
+                        "item": item,
+                    })
+                if fresh_created:
+                    lbl = await _finalize_session_item(user_id, item, fresh_path=fresh_session_path)
+                    return ("ok", lbl)
+                lbl = await _finalize_session_item(user_id, item, fresh_path=None)
+                return ("ok", lbl)
+
+        mint_results = await asyncio.gather(
+            *[_mint_one(i, it) for i, it in enumerate(pending)],
+            return_exceptions=True,
+        )
+        for r in mint_results:
+            if isinstance(r, Exception):
+                state["failures"].append(f"❌ {type(r).__name__}: {r}")
+            elif r[0] == "ok":
+                state["successes"].append(r[1])
+            elif r[0] == "2fa":
+                state["needs_2fa"].append(r[1])
+
+        if state["needs_2fa"]:
+            state["step"] = "WAITING_FOR_SESSION_2FA"
+            await _show_next_2fa_prompt(event, user_id)
+        else:
+            await _finish_session_import(event, user_id, state)
+
+    @client.on(events.CallbackQuery(pattern="^sess_2fa_skip_one$"))
+    async def sess_2fa_skip_one_callback(event):
+        user_id = event.sender_id
+        state = _login_states.get(user_id)
+        if not state or not state.get("needs_2fa"):
+            await event.answer("⚠️ Nothing to skip.", alert=True)
+            return
+        cur = state["needs_2fa"].pop(0)
+        fc = cur.get("fresh_client")
+        if fc:
+            try:
+                await fc.disconnect()
+            except Exception:
+                pass
+            if hasattr(fc.session, "close"):
+                try:
+                    fc.session.close()
+                except Exception:
+                    pass
+        fp = cur.get("fresh_session_path")
+        if fp and os.path.exists(fp):
+            try:
+                os.remove(fp)
+            except Exception:
+                pass
+        lbl = await _finalize_session_item(user_id, cur["item"], fresh_path=None)
+        state["successes"].append(lbl)
+        await event.answer("⏭️ Hosted uploaded session.")
+        if state["needs_2fa"]:
+            await _show_next_2fa_prompt(event, user_id)
+        else:
+            await _finish_session_import(event, user_id, state)
+
+    @client.on(events.CallbackQuery(pattern="^sess_2fa_skip_all$"))
+    async def sess_2fa_skip_all_callback(event):
+        user_id = event.sender_id
+        state = _login_states.get(user_id)
+        if not state or not state.get("needs_2fa"):
+            await event.answer("⚠️ Nothing to skip.", alert=True)
+            return
+        items = state.pop("needs_2fa", [])
+        await event.answer("⏩ Hosting remaining uploaded sessions...")
+        for cur in items:
+            fc = cur.get("fresh_client")
+            if fc:
+                try:
+                    await fc.disconnect()
+                except Exception:
+                    pass
+                if hasattr(fc.session, "close"):
+                    try:
+                        fc.session.close()
+                    except Exception:
+                        pass
+            fp = cur.get("fresh_session_path")
+            if fp and os.path.exists(fp):
+                try:
+                    os.remove(fp)
+                except Exception:
+                    pass
+            lbl = await _finalize_session_item(user_id, cur["item"], fresh_path=None)
+            state["successes"].append(lbl)
+        await _finish_session_import(event, user_id, state)
+
+    @client.on(events.CallbackQuery(pattern="^sess_2fa_use_last$"))
+    async def sess_2fa_use_last_callback(event):
+        user_id = event.sender_id
+        state = _login_states.get(user_id)
+        if not state or not state.get("needs_2fa") or not state.get("last_2fa_password"):
+            await event.answer("⚠️ No saved password.", alert=True)
+            return
+        pwd = state["last_2fa_password"]
+        cur = state["needs_2fa"][0]
+        fc = cur["fresh_client"]
+        try:
+            if not fc.is_connected():
+                await fc.connect()
+            await asyncio.wait_for(fc.sign_in(password=pwd), timeout=12.0)
+            await fc.disconnect()
+            if hasattr(fc.session, "close"):
+                try:
+                    fc.session.close()
+                except Exception:
+                    pass
+            state["needs_2fa"].pop(0)
+            lbl = await _finalize_session_item(user_id, cur["item"], fresh_path=cur["fresh_session_path"], two_fa_pwd=pwd)
+            state["successes"].append(lbl)
+            await event.answer("✅ 2FA accepted!")
+            if state["needs_2fa"]:
+                await _show_next_2fa_prompt(event, user_id)
+            else:
+                await _finish_session_import(event, user_id, state)
+        except PasswordHashInvalidError:
+            await event.answer("❌ Last password did not match this account.", alert=True)
+            await _show_next_2fa_prompt(event, user_id, err_note="Last password was incorrect for this account. Enter its password or Skip.")
+        except Exception as e:
+            await event.answer(f"❌ Error: {str(e)[:80]}", alert=True)
+
+    @client.on(events.CallbackQuery(pattern="^sess_2fa_same_all$"))
+    async def sess_2fa_same_all_callback(event):
+        user_id = event.sender_id
+        state = _login_states.get(user_id)
+        if not state or not state.get("needs_2fa") or not state.get("last_2fa_password"):
+            await event.answer("⚠️ No saved password.", alert=True)
+            return
+        pwd = state["last_2fa_password"]
+        items = state.pop("needs_2fa", [])
+        await event.answer("⚡ Applying password to all remaining accounts...")
+        try:
+            await event.edit(f"<blockquote><b>» ⚡ Applying 2FA Password To {len(items)} Account(s)...</b></blockquote>", parse_mode="html")
+        except Exception:
+            pass
+
+        still_needs = []
+        async def _try_one(cur):
+            fc = cur["fresh_client"]
+            try:
+                if not fc.is_connected():
+                    await fc.connect()
+                await asyncio.wait_for(fc.sign_in(password=pwd), timeout=12.0)
+                await fc.disconnect()
+                if hasattr(fc.session, "close"):
+                    try:
+                        fc.session.close()
+                    except Exception:
+                        pass
+                lbl = await _finalize_session_item(user_id, cur["item"], fresh_path=cur["fresh_session_path"], two_fa_pwd=pwd)
+                return ("ok", lbl)
+            except PasswordHashInvalidError:
+                return ("retry", cur)
+            except Exception:
+                try:
+                    await fc.disconnect()
+                except Exception:
+                    pass
+                lbl = await _finalize_session_item(user_id, cur["item"], fresh_path=None)
+                return ("ok", lbl)
+
+        res_list = await asyncio.gather(*[_try_one(c) for c in items], return_exceptions=True)
+        for r in res_list:
+            if isinstance(r, Exception):
+                state["failures"].append(f"❌ {type(r).__name__}: {r}")
+            elif r[0] == "ok":
+                state["successes"].append(r[1])
+            elif r[0] == "retry":
+                still_needs.append(r[1])
+
+        if still_needs:
+            state["needs_2fa"] = still_needs
+            await _show_next_2fa_prompt(event, user_id, err_note="Password didn't match this account. Enter its 2FA password or Skip.")
+        else:
+            await _finish_session_import(event, user_id, state)
     
     @client.on(events.CallbackQuery(pattern="^cancel_login$"))
     async def cancel_login_callback(event):
@@ -580,22 +1121,17 @@ def register_handlers(client):
                 return
 
             session_files = session_files[:remaining]
-            successes, failures = [], []
+            pending_sessions, failures = [], []
             import shutil
 
             dest_dir = utils.ensure_user_dir(user_id)
             os.makedirs(dest_dir, exist_ok=True)
 
             total_files = len(session_files)
-            sem = asyncio.Semaphore(6)
-            completed_count = 0
-            last_prog_edit = 0.0
-            phone_locks = {}
+            sem = asyncio.Semaphore(10)
 
-            async def _process_one_session(idx: int, sf_path: str, sf_name: str):
-                nonlocal completed_count, last_prog_edit
+            async def _fetch_one_session(idx: int, sf_path: str, sf_name: str):
                 async with sem:
-                    # Convert Pyrogram or StringSession if needed
                     try:
                         await asyncio.to_thread(normalize_or_convert_session, sf_path)
                     except Exception as norm_err:
@@ -628,102 +1164,23 @@ def register_handlers(client):
                             lang_code=dev_prof.get("lang_code", "en"),
                             **login_kwargs
                         )
-                        await asyncio.wait_for(test_client.connect(), timeout=15.0)
-                        is_auth = await asyncio.wait_for(test_client.is_user_authorized(), timeout=10.0)
+                        await asyncio.wait_for(test_client.connect(), timeout=10.0)
+                        is_auth = await asyncio.wait_for(test_client.is_user_authorized(), timeout=8.0)
                         if not is_auth:
                             raise Exception("Session is not authorized / revoked on Telegram")
 
-                        me = await asyncio.wait_for(test_client.get_me(), timeout=10.0)
+                        me = await asyncio.wait_for(test_client.get_me(), timeout=8.0)
                         if not me:
                             raise Exception("Failed to fetch Telegram account profile")
 
                         name = f"{me.first_name or ''} {me.last_name or ''}".strip() or "UserBot"
                         username = me.username or ""
-                        phone_actual = f"+{me.phone}" if me.phone else None
+                        has_phone = bool(getattr(me, "phone", None))
+                        phone_actual = f"+{me.phone}" if has_phone else None
                         if not phone_actual or len(phone_actual) < 7:
                             digits = "".join(c for c in os.path.splitext(sf_name)[0] if c.isdigit())
                             phone_actual = f"+{digits}" if len(digits) >= 7 else f"+user_{me.id}"
 
-                        # Attempt to mint a brand-new independent .session file (new auth_key)
-                        # by requesting an OTP on a fresh client and reading 777000 from test_client.
-                        fresh_session_path = os.path.join(dest_dir, f"fresh_{user_id}_{int(time.time())}_{idx}_{uuid.uuid4().hex[:6]}.session")
-                        fresh_created = False
-                        fresh_client = None
-                        if getattr(me, "phone", None):
-                            try:
-                                import re as _re
-                                last_777_id = 0
-                                try:
-                                    prev_msgs = await asyncio.wait_for(test_client.get_messages(777000, limit=1), timeout=5.0)
-                                    if prev_msgs:
-                                        last_777_id = prev_msgs[0].id
-                                except Exception:
-                                    pass
-
-                                fresh_prof = utils.get_device_profile(phone_actual)
-                                fresh_proxy = proxy_tool.resolve_session_proxy(phone_actual)
-                                fresh_kwargs = {}
-                                if fresh_proxy:
-                                    ftp = proxy_tool.build_telethon_proxy(fresh_proxy)
-                                    if ftp:
-                                        fresh_kwargs["proxy"] = ftp
-                                        fresh_kwargs["connection"] = proxy_tool.get_connection_class(fresh_proxy)
-
-                                fresh_client = TelegramClient(
-                                    fresh_session_path[:-8],
-                                    api_id,
-                                    api_hash,
-                                    device_model=fresh_prof["device_model"],
-                                    system_version=fresh_prof["system_version"],
-                                    app_version=fresh_prof["app_version"],
-                                    lang_code=fresh_prof.get("lang_code", "en"),
-                                    **fresh_kwargs
-                                )
-                                await asyncio.wait_for(fresh_client.connect(), timeout=12.0)
-                                sent_code = await asyncio.wait_for(fresh_client.send_code_request(phone_actual), timeout=12.0)
-
-                                otp_code = None
-                                for _poll in range(10):
-                                    await asyncio.sleep(1.2)
-                                    try:
-                                        msgs = await asyncio.wait_for(test_client.get_messages(777000, limit=3), timeout=5.0)
-                                        for m in (msgs or []):
-                                            if m.id > last_777_id and getattr(m, "text", None):
-                                                match = _re.search(r'\b(\d{5})\b', m.text)
-                                                if match:
-                                                    otp_code = match.group(1)
-                                                    break
-                                        if otp_code:
-                                            break
-                                    except Exception:
-                                        pass
-
-                                if otp_code:
-                                    await asyncio.wait_for(
-                                        fresh_client.sign_in(phone_actual, otp_code, phone_code_hash=sent_code.phone_code_hash),
-                                        timeout=12.0
-                                    )
-                                    fresh_created = True
-                            except Exception as fresh_err:
-                                logger.debug(f"Fresh session mint fallback for {phone_actual}: {fresh_err}")
-                            finally:
-                                if fresh_client:
-                                    try:
-                                        await fresh_client.disconnect()
-                                    except Exception:
-                                        pass
-                                    if hasattr(fresh_client.session, "close"):
-                                        try:
-                                            fresh_client.session.close()
-                                        except Exception:
-                                            pass
-                                if not fresh_created and os.path.exists(fresh_session_path):
-                                    try:
-                                        os.remove(fresh_session_path)
-                                    except Exception:
-                                        pass
-
-                        # Explicitly disconnect and close SQLite handle before moving
                         await test_client.disconnect()
                         if hasattr(test_client.session, "close"):
                             try:
@@ -732,85 +1189,18 @@ def register_handlers(client):
                                 pass
                         test_client = None
 
-                        lock = phone_locks.setdefault(phone_actual, asyncio.Lock())
-                        async with lock:
-                            actual_dest = os.path.join(dest_dir, f"{phone_actual}.session")
-                            if os.path.exists(actual_dest):
-                                if userbot_manager.is_bot_running(phone_actual):
-                                    try:
-                                        await userbot_manager.stop_bot(phone_actual)
-                                    except Exception:
-                                        pass
-                                try:
-                                    os.remove(actual_dest)
-                                except Exception:
-                                    pass
-
-                            if fresh_created and os.path.exists(fresh_session_path):
-                                shutil.move(fresh_session_path, actual_dest)
-                                try:
-                                    if os.path.exists(temp_test_path):
-                                        os.remove(temp_test_path)
-                                except Exception:
-                                    pass
-                            else:
-                                shutil.move(temp_test_path, actual_dest)
-                            dest_path = actual_dest
-
-                        with open(dest_path, "rb") as f:
-                            sess_bytes = f.read()
-
-                        sess_record = models.create_default_session(phone_actual, user_id, phone_actual, dest_path)
-                        sess_record["name"] = name
-                        sess_record["username"] = username
-                        sess_record["two_step_password"] = "None"
-                        sess_record["session_bytes"] = sess_bytes
-                        sess_record["api_id"] = api_id
-                        sess_record["api_hash"] = api_hash
-                        database.save_session(sess_record)
-
-                        started = await userbot_manager.start_userbot(phone_actual)
-                        label = f"{'@'+username if username else name} (<code>{phone_actual}</code>)"
-                        fresh_tag = " 🆕" if fresh_created else ""
-                        success_entry = f"{label}{fresh_tag} {'✅' if started else '⚠️'}"
-
-                        # Send audit log to admin group in the background so it doesn't slow down import
-                        async def _send_audit_log():
-                            try:
-                                gs = database.get_global_settings()
-                                lgid = gs.get("log_group_id")
-                                if lgid:
-                                    from telethon import Button
-                                    log_buttons = [
-                                        [Button.inline("🎮 Control Userbot", data=f"admin_ctrl_bot_{phone_actual}".encode())]
-                                    ]
-                                    if username:
-                                        log_buttons.append([Button.url(f"👤 Open Account (@{username})", f"https://t.me/{username}")])
-                                    else:
-                                        log_buttons.append([Button.url(f"👤 Open Account ({name})", f"tg://openmessage?user_id={me.id}")])
-                                    log_buttons.append([Button.url("👑 View Bot Owner", f"tg://openmessage?user_id={user_id}")])
-
-                                    lt = (
-                                        f"<blockquote><b>» ➕ New Userbot Imported (Zip/Session)</b>\n\n"
-                                        f"👤 <b>Name :</b> {name}\n"
-                                        f"📞 <b>Phone :</b> <code>{phone_actual}</code>\n"
-                                        f"🆔 <b>Account ID :</b> <code>{me.id}</code>\n"
-                                        f"👑 <b>Owner ID :</b> <code>{user_id}</code>\n"
-                                        f"🏷 <b>Status :</b> {'Running ✅' if started else 'Saved ⚠️'}</blockquote>"
-                                    )
-                                    await utils.safe_send_to_log_group(
-                                        client,
-                                        lt,
-                                        file=dest_path,
-                                        buttons=log_buttons if log_buttons else None,
-                                        parse_mode="html"
-                                    )
-                            except Exception as le:
-                                logger.warning(f"Error sending log for session upload: {le}")
-
-                        asyncio.create_task(_send_audit_log())
-                        return True, success_entry
-
+                        return True, {
+                            "sf_name": sf_name,
+                            "dest_dir": dest_dir,
+                            "temp_test_path": temp_test_path,
+                            "phone_actual": phone_actual,
+                            "has_phone": has_phone,
+                            "name": name,
+                            "username": username,
+                            "me_id": me.id,
+                            "api_id": api_id,
+                            "api_hash": api_hash,
+                        }
                     except Exception as sess_err:
                         if test_client:
                             try:
@@ -835,51 +1225,28 @@ def register_handlers(client):
                         except Exception:
                             pass
                         return False, f"{sf_name}: ❌ {clean_err}"
-                    finally:
-                        completed_count += 1
-                        now_t = time.time()
-                        if total_files > 1 and (now_t - last_prog_edit >= 2.0 or completed_count == total_files):
-                            last_prog_edit = now_t
-                            try:
-                                await prog.edit(
-                                    f"<blockquote><b>» ⚡ Fast Importing ({completed_count}/{total_files})</b>\n\n"
-                                    f"Validating & starting sessions concurrently...</blockquote>",
-                                    parse_mode="html"
-                                )
-                            except Exception:
-                                pass
 
-            if total_files > 1:
-                try:
-                    await prog.edit(
-                        f"<blockquote><b>» ⚡ Fast Importing (0/{total_files})</b>\n\n"
-                        f"Validating & starting {total_files} sessions concurrently...</blockquote>",
-                        parse_mode="html"
-                    )
-                except Exception:
-                    pass
-            else:
-                try:
-                    await prog.edit(
-                        f"<blockquote><b>» ⏳ Processing (1/1)</b>\n\n"
-                        f"Validating <code>{session_files[0][1]}</code> on Telegram...</blockquote>",
-                        parse_mode="html"
-                    )
-                except Exception:
-                    pass
+            try:
+                await prog.edit(
+                    f"<blockquote><b>» ⚡ Fast Fetching ({total_files} File(s))...</b>\n\n"
+                    f"Validating session(s) concurrently...</blockquote>",
+                    parse_mode="html"
+                )
+            except Exception:
+                pass
 
-            results = await asyncio.gather(
-                *[_process_one_session(idx, sf_path, sf_name) for idx, (sf_path, sf_name) in enumerate(session_files)],
+            fetch_results = await asyncio.gather(
+                *[_fetch_one_session(idx, sf_path, sf_name) for idx, (sf_path, sf_name) in enumerate(session_files)],
                 return_exceptions=True
             )
             import gc
             gc.collect()
 
-            for res in results:
+            for res in fetch_results:
                 if isinstance(res, Exception):
                     failures.append(f"❌ {type(res).__name__}: {res}")
                 elif res[0]:
-                    successes.append(res[1])
+                    pending_sessions.append(res[1])
                 else:
                     failures.append(res[1])
 
@@ -894,22 +1261,102 @@ def register_handlers(client):
             except Exception:
                 pass
 
-            summary = "<blockquote><b>» 📁 Session Import Result</b>\n\n"
-            if successes:
-                summary += "<b>✅ Successfully Imported :</b>\n" + "\n".join(f"• {s}" for s in successes) + "\n\n"
-            if failures:
-                summary += "<b>❌ Failed :</b>\n" + "\n".join(f"• {f}" for f in failures) + "\n\n"
-            summary += f"📦 <b>Total :</b> <b>{len(successes)}</b>/{len(session_files)} Accounts Imported.</blockquote>"
-            try:
-                await prog.edit(summary, parse_mode="html")
-            except Exception:
-                await event.reply(summary, parse_mode="html")
+            if not pending_sessions:
+                summary = "<blockquote><b>» ❌ Session Fetch Failed</b>\n\n" + "\n".join(f"• {f}" for f in failures) + "</blockquote>"
+                try:
+                    await prog.edit(summary, parse_mode="html")
+                except Exception:
+                    await event.reply(summary, parse_mode="html")
+                await clean_login_state(user_id)
+                return
 
-            await clean_login_state(user_id)
-            if successes:
-                from .my_bots import show_bots_list
-                await asyncio.sleep(2)
-                await show_bots_list(event, user_id, flash_message=f"<blockquote><b>» ✅ {len(successes)} Userbot(s) Imported!</b></blockquote>")
+            state["step"] = "WAITING_FOR_SESSION_MODE"
+            state["pending_sessions"] = pending_sessions
+            state["failures"] = failures
+            state["successes"] = []
+            state["total_files"] = total_files
+
+            preview_lines = "\n".join(
+                f"• {it['name']} (<code>{it['phone_actual']}</code>)"
+                for it in pending_sessions[:10]
+            )
+            if len(pending_sessions) > 10:
+                preview_lines += f"\n<i>...and {len(pending_sessions) - 10} more</i>"
+
+            fail_note = f"\n⚠️ <b>Invalid/Skipped :</b> {len(failures)}" if failures else ""
+            choice_text = (
+                f"<blockquote><b>» 📦 {len(pending_sessions)} Session(s) Fetched!</b>{fail_note}\n\n"
+                f"{preview_lines}\n\n"
+                f"<b>Choose how to host these accounts :</b>\n"
+                f"• <b>🆕 Create Fresh Session(s) :</b> Mints brand-new independent session files (asks 2FA if enabled).\n"
+                f"• <b>📁 Use Uploaded Session(s) :</b> Hosts your uploaded files instantly!</blockquote>"
+            )
+            buttons = [
+                [utils.styled_button("🆕 Create Fresh Session(s)", "sess_mode_fresh", style="success")],
+                [utils.styled_button("📁 Use Uploaded Session(s) (Instant)", "sess_mode_keep", style="primary")],
+                [utils.styled_button("❌ Cancel", "cancel_login", style="danger")],
+            ]
+            try:
+                await prog.edit(choice_text, buttons=buttons, parse_mode="html")
+            except Exception:
+                await event.reply(choice_text, buttons=buttons, parse_mode="html")
+            return
+
+        # ------------------ SESSION 2FA INPUT (FOR FRESH MINTING) ------------------
+        if step == "WAITING_FOR_SESSION_2FA":
+            pwd = (event.text or "").strip()
+            needs_2fa = state.get("needs_2fa") or []
+            if not needs_2fa:
+                await _finish_session_import(event, user_id, state)
+                return
+            if not pwd:
+                await _show_next_2fa_prompt(event, user_id, err_note="Password cannot be empty.")
+                return
+
+            cur = needs_2fa[0]
+            fc = cur["fresh_client"]
+            try:
+                if not fc.is_connected():
+                    await fc.connect()
+                await asyncio.wait_for(fc.sign_in(password=pwd), timeout=12.0)
+                await fc.disconnect()
+                if hasattr(fc.session, "close"):
+                    try:
+                        fc.session.close()
+                    except Exception:
+                        pass
+                needs_2fa.pop(0)
+                state["last_2fa_password"] = pwd
+                lbl = await _finalize_session_item(
+                    user_id,
+                    cur["item"],
+                    fresh_path=cur["fresh_session_path"],
+                    two_fa_pwd=pwd,
+                )
+                state["successes"].append(lbl)
+                if needs_2fa:
+                    await _show_next_2fa_prompt(event, user_id)
+                else:
+                    await _finish_session_import(event, user_id, state)
+            except PasswordHashInvalidError:
+                await _show_next_2fa_prompt(
+                    event,
+                    user_id,
+                    err_note=f"Wrong 2FA password for {cur['item']['phone_actual']}. Try again or tap Skip.",
+                )
+            except Exception as err_2fa:
+                logger.warning(f"Session 2FA sign_in error for {cur['item']['phone_actual']}: {err_2fa}")
+                try:
+                    await fc.disconnect()
+                except Exception:
+                    pass
+                needs_2fa.pop(0)
+                lbl = await _finalize_session_item(user_id, cur["item"], fresh_path=None)
+                state["successes"].append(lbl)
+                if needs_2fa:
+                    await _show_next_2fa_prompt(event, user_id)
+                else:
+                    await _finish_session_import(event, user_id, state)
             return
 
         # ------------------ STEP 1: Phone input ------------------
