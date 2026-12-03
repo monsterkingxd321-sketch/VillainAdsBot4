@@ -4321,8 +4321,10 @@ class UserBot:
 
                                 is_explicit_mention = False
                                 raw_text_lower = (event.raw_text or "").lower()
-                                if self.username and f"@{self.username.lower()}" in raw_text_lower:
-                                    is_explicit_mention = True
+                                if self.username:
+                                    uname_l = self.username.lower()
+                                    if re.search(rf"(?<![a-z0-9_])@{re.escape(uname_l)}(?![a-z0-9_])", raw_text_lower):
+                                        is_explicit_mention = True
                                 if self.me_id and f"tg://user?id={self.me_id}" in raw_text_lower:
                                     is_explicit_mention = True
                                 if getattr(event, "entities", None):
@@ -4332,16 +4334,13 @@ class UserBot:
                                                 if getattr(ent, "user_id", None) == self.me_id:
                                                     is_explicit_mention = True
                                                     break
+                                            elif isinstance(ent, tl_types.MessageEntityMention) and self.username and event.raw_text:
+                                                ent_txt = event.raw_text[ent.offset:ent.offset + ent.length].lstrip("@").lower()
+                                                if ent_txt == self.username.lower():
+                                                    is_explicit_mention = True
+                                                    break
                                     except Exception:
                                         pass
-
-                                # Fallback: only if event.mentioned is True AND text does not explicitly target another username
-                                if not is_explicit_mention and getattr(event, "mentioned", False):
-                                    other_mentions = re.findall(r"@([a-zA-Z0-9_]{3,32})", raw_text_lower)
-                                    if not other_mentions:
-                                        is_explicit_mention = True
-                                    elif self.username and self.username.lower() in other_mentions:
-                                        is_explicit_mention = True
 
                                 is_reply_target = is_explicit_mention or is_reply_to_us
 
@@ -4766,7 +4765,7 @@ class UserBot:
             try:
                 sess = database.get_session(self.session_id)
                 st = (sess.get("settings") if sess else None) or self.settings or {}
-                if not st.get("autochat_enabled", False):
+                if not (st.get("autochat_enabled", False) and st.get("autochat_proactive", False)):
                     await asyncio.sleep(15)
                     continue
 
@@ -4779,7 +4778,7 @@ class UserBot:
                 # Re-check after sleep in case user toggled it off
                 sess = database.get_session(self.session_id)
                 st = (sess.get("settings") if sess else None) or self.settings or {}
-                if not st.get("autochat_enabled", False):
+                if not (st.get("autochat_enabled", False) and st.get("autochat_proactive", False)):
                     continue
 
                 groups = await self.get_groups()
