@@ -1049,12 +1049,41 @@ async def join_channel_detailed(client: TelegramClient, ch: str, extract_addlist
             if not input_peers:
                 return False, "No joinable chats found in addlist"
 
-            try:
-                upd_res = await asyncio.wait_for(
-                    client(JoinChatlistInviteRequest(slug=slug, peers=input_peers)),
-                    timeout=25.0,
-                )
-                if extract_addlist:
+            if extract_addlist:
+                # Extract mode: join each group/channel directly so NO folder is created.
+                # If the account already had this folder, remove the folder while keeping chats.
+                joined_cnt = 0
+                failed_direct = 0
+                for ip in channel_peers:
+                    try:
+                        await asyncio.wait_for(client(JoinChannelRequest(ip)), timeout=20.0)
+                        joined_cnt += 1
+                    except Exception as e_ch:
+                        if _flood_wait_seconds(e_ch):
+                            raise
+                        err_ch = str(e_ch).lower()
+                        if "already" in err_ch or "user_already_participant" in err_ch:
+                            joined_cnt += 1
+                        elif "request" in err_ch or "invite_request_sent" in err_ch or "inviterequestsent" in err_ch:
+                            joined_cnt += 1
+                        else:
+                            failed_direct += 1
+                    await asyncio.sleep(0.8)
+
+                if already_filter_id:
+                    await _delete_folder_keep_chats(already_filter_id)
+
+                if joined_cnt > 0:
+                    logger.info(f"Extracted addlist {slug} directly ({joined_cnt}/{len(channel_peers)} chats, no folder)")
+                    return True, f"Extracted {joined_cnt}/{len(channel_peers)} chats (no folder)"
+
+                # Fallback: if direct JoinChannel failed (e.g. private/basic chats), join via chatlist then delete folder
+                try:
+                    upd_res = await asyncio.wait_for(
+                        client(JoinChatlistInviteRequest(slug=slug, peers=input_peers)),
+                        timeout=25.0,
+                    )
+                    await asyncio.sleep(1.0)
                     fid = already_filter_id
                     if not fid:
                         for upd in (getattr(upd_res, "updates", None) or []):
@@ -1072,11 +1101,21 @@ async def join_channel_detailed(client: TelegramClient, ch: str, extract_addlist
                         except Exception:
                             pass
                     removed = await _delete_folder_keep_chats(fid) if fid else False
-                    logger.info(f"Extracted addlist {slug} ({len(input_peers)} chats, folder_removed={removed})")
+                    logger.info(f"Extracted addlist {slug} via chatlist fallback ({len(input_peers)} chats, folder_removed={removed})")
                     return True, (
                         f"Extracted {len(input_peers)} chats & deleted folder"
                         if removed else f"Joined {len(input_peers)} chats from addlist"
                     )
+                except Exception as e_fb:
+                    if _flood_wait_seconds(e_fb):
+                        raise
+                    raise e_fb
+
+            try:
+                upd_res = await asyncio.wait_for(
+                    client(JoinChatlistInviteRequest(slug=slug, peers=input_peers)),
+                    timeout=25.0,
+                )
                 logger.info(f"Successfully joined addlist {slug} ({len(input_peers)} chats)")
                 return True, f"Joined addlist ({len(input_peers)} chats)"
             except Exception as e_addlist:

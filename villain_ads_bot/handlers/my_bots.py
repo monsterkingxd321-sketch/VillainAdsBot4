@@ -1241,9 +1241,10 @@ def register_handlers(client):
         await event.reply(text, buttons=buttons, parse_mode="html")
 
     async def _execute_all_bots_join(event, user_id: int, links: list, extract_addlist: bool = False):
+        chat_id = event.chat_id
         sessions = get_effective_sessions(user_id)
         if not sessions:
-            await event.reply("<blockquote><b>» ❌ No Userbot Sessions Found.</b></blockquote>", parse_mode="html")
+            await client.send_message(chat_id, "<blockquote><b>» ❌ No Userbot Sessions Found.</b></blockquote>", parse_mode="html")
             return
 
         stopped_sessions = [s for s in sessions if not userbot_manager.is_bot_running(s["phone"])]
@@ -1259,11 +1260,12 @@ def register_handlers(client):
 
         running_phones = [s["phone"] for s in sessions if userbot_manager.is_bot_running(s["phone"])]
         if not running_phones:
-            await event.reply("<blockquote><b>» ❌ None Of The Userbots Are Running.</b></blockquote>", parse_mode="html")
+            await client.send_message(chat_id, "<blockquote><b>» ❌ None Of The Userbots Are Running.</b></blockquote>", parse_mode="html")
             return
 
         mode_tag = " (Extracting Groups)" if extract_addlist else ""
-        progress_msg = await event.reply(
+        progress_msg = await client.send_message(
+            chat_id,
             f"<blockquote><b>⚡ Joining {len(links)} Group(s) Across {len(running_phones)} Userbot(s){mode_tag}...</b></blockquote>",
             parse_mode="html"
         )
@@ -1300,35 +1302,46 @@ def register_handlers(client):
             except Exception:
                 pass
 
-        async def _join_one_bot(phone_num):
-            bot_obj = userbot_manager.find_running_bot(phone_num)
-            if not bot_obj or not bot_obj.client:
-                return None
-            per_bot_state[phone_num] = {"joined": 0, "failed": 0, "flood_waits": 0, "wait_total": 0, "done": False}
+        join_sem = asyncio.Semaphore(4)
 
-            async def _on_progress(done, total, st):
-                per_bot_state[phone_num] = {
-                    "joined": st.get("joined", 0),
-                    "failed": st.get("failed", 0),
-                    "flood_waits": st.get("flood_waits", 0),
-                    "wait_total": st.get("wait_total", 0),
-                    "done": done >= total,
-                }
-                await _maybe_update_progress()
+        async def _join_one_bot(idx: int, phone_num: str):
+            # Stagger starts slightly so all bots don't hit the exact same invite link at the exact same millisecond
+            if idx > 0:
+                await asyncio.sleep(min(idx * 0.7, 4.0))
+            async with join_sem:
+                bot_obj = userbot_manager.find_running_bot(phone_num)
+                if not bot_obj or not bot_obj.client:
+                    return None
+                try:
+                    if hasattr(bot_obj.client, "is_connected") and not bot_obj.client.is_connected():
+                        await asyncio.wait_for(bot_obj.client.connect(), timeout=15.0)
+                except Exception as conn_err:
+                    logger.warning(f"Reconnect failed before join for {phone_num}: {conn_err}")
+                per_bot_state[phone_num] = {"joined": 0, "failed": 0, "flood_waits": 0, "wait_total": 0, "done": False}
 
-            res = await joiner.join_many(
-                bot_obj.client, links,
-                progress_msg=None,
-                progress_callback=_on_progress,
-                extract_addlist=extract_addlist,
-            )
-            per_bot_state[phone_num]["done"] = True
-            bot_obj.groups_cache_time = 0
-            await _maybe_update_progress(force=True)
-            return res
+                async def _on_progress(done, total, st):
+                    per_bot_state[phone_num] = {
+                        "joined": st.get("joined", 0),
+                        "failed": st.get("failed", 0),
+                        "flood_waits": st.get("flood_waits", 0),
+                        "wait_total": st.get("wait_total", 0),
+                        "done": done >= total,
+                    }
+                    await _maybe_update_progress()
+
+                res = await joiner.join_many(
+                    bot_obj.client, links,
+                    progress_msg=None,
+                    progress_callback=_on_progress,
+                    extract_addlist=extract_addlist,
+                )
+                per_bot_state[phone_num]["done"] = True
+                bot_obj.groups_cache_time = 0
+                await _maybe_update_progress(force=True)
+                return res
 
         bot_results = await asyncio.gather(
-            *[_join_one_bot(p) for p in running_phones],
+            *[_join_one_bot(idx, p) for idx, p in enumerate(running_phones)],
             return_exceptions=True
         )
 
@@ -1384,20 +1397,21 @@ def register_handlers(client):
         await show_all_slots_dashboard(event, user_id, flash_message=flash, fetch_all=is_system_all_mode(user_id))
 
     async def _execute_single_bot_join(event, user_id: int, phone: str, links: list, extract_addlist: bool = False):
+        chat_id = event.chat_id
         if not userbot_manager.is_bot_running(phone):
             try:
                 await userbot_manager.start_userbot(phone, user_id)
             except Exception:
                 pass
         if not userbot_manager.is_bot_running(phone):
-            await event.reply("<blockquote><b>» ❌ Userbot Could Not Be Started.</b></blockquote>", parse_mode="html")
+            await client.send_message(chat_id, "<blockquote><b>» ❌ Userbot Could Not Be Started.</b></blockquote>", parse_mode="html")
             return
 
         bot_obj = userbot_manager.find_running_bot(phone)
         if len(links) == 1:
             link = links[0]
-            progress_msg = await event.reply("⏳ <b>Joining Group...</b>", parse_mode="html")
-            join_t = 90.0 if "addlist" in link.lower() else 35.0
+            progress_msg = await client.send_message(chat_id, "⏳ <b>Joining Group...</b>", parse_mode="html")
+            join_t = 120.0 if "addlist" in link.lower() else 45.0
             try:
                 success, join_reason = await asyncio.wait_for(
                     join_channel_detailed(bot_obj.client, link, extract_addlist=extract_addlist),
@@ -1433,7 +1447,8 @@ def register_handlers(client):
                     pass
                 flash = f"<blockquote><b>» ❌ Failed To Join Group</b>\n\n• <b>Target :</b> <code>{link}</code>\n• <i>{join_reason}</i></blockquote>"
         else:
-            progress_msg = await event.reply(
+            progress_msg = await client.send_message(
+                chat_id,
                 f"⏳ <b>Joining {len(links)} Groups...</b> <code>(0/{len(links)})</code>",
                 parse_mode="html"
             )
@@ -5139,7 +5154,7 @@ def register_handlers(client):
                 return
                 
             strip_chars = "\'\"`()[]{}<> \t\n\r"
-            links = [re.sub(r'<[^>]+>', '', x).strip().strip(strip_chars) for x in re.split(r'[,;\n\r\t]+', raw_text) if x.strip()]
+            links = [re.sub(r'<[^>]+>', '', x).strip().strip(strip_chars) for x in re.split(r'[,;\s]+', raw_text) if x.strip()]
             links = [x for x in links if x]
             if not links:
                 await event.reply("<blockquote><b>» ❌ No Valid Links Provided.</b></blockquote>", parse_mode="html")
@@ -5304,7 +5319,7 @@ def register_handlers(client):
                 return
 
             strip_chars = "\'\"`()[]{}<> \t\n\r"
-            links = [re.sub(r'<[^>]+>', '', x).strip().strip(strip_chars) for x in re.split(r'[,;\n\r\t]+', raw_text) if x.strip()]
+            links = [re.sub(r'<[^>]+>', '', x).strip().strip(strip_chars) for x in re.split(r'[,;\s]+', raw_text) if x.strip()]
             links = [x for x in links if x]
             if not links:
                 await event.reply("<blockquote><b>» ❌ No Valid Links Provided.</b></blockquote>", parse_mode="html")

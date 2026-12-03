@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 # Default pause between two join requests (safe delay to prevent Telegram flood limits)
 DEFAULT_DELAY = 1.5
 # Maximum time we are willing to wait for a single flood wait (prevents freezing for 15+ mins)
-MAX_FLOOD_WAIT = 120
+MAX_FLOOD_WAIT = 180
 
 
 def _flood_seconds(exc) -> int:
@@ -46,12 +46,19 @@ async def join_many(client, links, progress_msg=None, delay: float = DEFAULT_DEL
 
     for index, link in enumerate(links, 1):
         remaining = total - index + 1
-        join_timeout = 90.0 if "addlist" in str(link).lower() else 35.0
+        join_timeout = 120.0 if "addlist" in str(link).lower() else 45.0
         try:
-            ok, reason = await asyncio.wait_for(
-                join_channel_detailed(client, link, extract_addlist=extract_addlist),
-                timeout=join_timeout,
-            )
+            try:
+                ok, reason = await asyncio.wait_for(
+                    join_channel_detailed(client, link, extract_addlist=extract_addlist),
+                    timeout=join_timeout,
+                )
+            except asyncio.TimeoutError:
+                await asyncio.sleep(2.0)
+                ok, reason = await asyncio.wait_for(
+                    join_channel_detailed(client, link, extract_addlist=extract_addlist),
+                    timeout=join_timeout,
+                )
             if ok:
                 joined += 1
             else:
