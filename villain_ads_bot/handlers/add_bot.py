@@ -1,4 +1,5 @@
 import os
+import io
 import logging
 import asyncio
 import zipfile
@@ -6,6 +7,7 @@ import tempfile
 import time
 import uuid
 import sqlite3
+import qrcode
 from telethon import events, TelegramClient
 from telethon.tl import types, functions
 from telethon.sessions import StringSession, SQLiteSession
@@ -174,6 +176,12 @@ async def clean_login_state(user_id: int):
     """
     if user_id in _login_states:
         state = _login_states.pop(user_id)
+        qr_task = state.get("qr_task")
+        if qr_task and not qr_task.done():
+            try:
+                qr_task.cancel()
+            except Exception:
+                pass
         temp_client = state.get("client")
         if temp_client:
             try:
@@ -924,11 +932,13 @@ def register_handlers(client):
             f"<blockquote><b>» ➕ Add Userbot Account</b>\n\n"
             f"📦 <b>Remaining Slots :</b> <b>{remaining}</b>\n\n"
             f"Choose A Login Method :\n"
+            f"• 📷 <b>QR Code Login</b> — scan from Telegram App (No OTP needed!)\n"
             f"• 📱 <b>Phone Login</b> — enter number + OTP\n"
             f"• 📁 <b>Upload .session / .zip</b> — import session file(s)</blockquote>"
         )
         buttons = [
-            [utils.styled_button("📱 Phone + Otp Login", "menu_add_bot_phone", style="success")],
+            [utils.styled_button("📷 QR Code Login (No OTP)", "menu_add_bot_qr", style="success")],
+            [utils.styled_button("📱 Phone + Otp Login", "menu_add_bot_phone", style="primary")],
             [utils.styled_button("📁 Upload .Session / .Zip", "menu_add_bot_session", style="primary")],
             [utils.styled_button("❌ Cancel", "cancel_login", style="danger")],
         ]
@@ -936,6 +946,209 @@ def register_handlers(client):
             await event.edit(choice_text, buttons=buttons, parse_mode="html")
         except Exception:
             await event.respond(choice_text, buttons=buttons, parse_mode="html")
+
+    def _build_qr_image_bytes(qr_url: str) -> io.BytesIO:
+        qr = qrcode.QRCode(version=1, error_correction=qrcode.constants.ERROR_CORRECT_L, box_size=10, border=3)
+        qr.add_data(qr_url)
+        qr.make(fit=True)
+        img = qr.make_image(fill_color="black", back_color="white")
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        buf.seek(0)
+        buf.name = "qr_login.png"
+        return buf
+
+    @client.on(events.CallbackQuery(pattern="^menu_add_bot_qr$"))
+    async def add_bot_qr_start(event):
+        try:
+            await event.answer()
+        except Exception:
+            pass
+        user_id = event.sender_id
+        user = database.get_user(user_id)
+        lang = user.get("language", "en") if user else "en"
+        allowed = utils.get_allowed_slots(user_id)
+        sessions = database.get_sessions(user_id)
+        if len(sessions) >= allowed:
+            try:
+                await event.edit(utils.get_text("error_no_slots", lang, allowed=allowed))
+            except Exception:
+                await event.respond(utils.get_text("error_no_slots", lang, allowed=allowed))
+            return
+
+        await clean_login_state(user_id)
+        try:
+            await event.edit("<blockquote><b>» 📷 Generating QR Code...</b>\n\nPlease wait a moment...</blockquote>", parse_mode="html")
+        except Exception:
+            pass
+
+        candidates = config.get_api_candidates()
+        proxy_cfg = proxy_tool.get_telethon_proxy()
+        temp_client = None
+        qr_login = None
+        last_err = None
+
+        for api_id, api_hash in candidates:
+            cand = None
+            try:
+                cand = TelegramClient(
+                    StringSession(),
+                    api_id,
+                    api_hash,
+                    proxy=proxy_cfg,
+                    device_model="VillainAdsBot Desktop",
+                    system_version="Windows 11",
+                    app_version="4.16.8 x64",
+                    connection_retries=2,
+                    retry_delay=1,
+                    timeout=10,
+                )
+                await asyncio.wait_for(cand.connect(), timeout=12.0)
+                qr_login = await asyncio.wait_for(cand.qr_login(), timeout=12.0)
+                temp_client = cand
+                break
+            except Exception as e:
+                last_err = e
+                logger.warning(f"QR login init failed for API {api_id}: {e}")
+                if cand:
+                    try:
+                        await cand.disconnect()
+                    except Exception:
+                        pass
+
+        if not temp_client or not qr_login:
+            err_msg = f"<blockquote><b>» ❌ QR Login Failed</b>\n\nCould not generate QR code: <code>{type(last_err).__name__ if last_err else 'UnknownError'}</code></blockquote>"
+            buttons = [
+                [utils.styled_button("🔄 Try Again", "menu_add_bot_qr", style="primary")],
+                [utils.styled_button("🔙 Back", "menu_add_bot", style="danger")],
+            ]
+            try:
+                await event.edit(err_msg, buttons=buttons, parse_mode="html")
+            except Exception:
+                await event.respond(err_msg, buttons=buttons, parse_mode="html")
+            return
+
+        state = {
+            "step": "WAITING_FOR_QR",
+            "login_method": "qr",
+            "client": temp_client,
+            "phone": None,
+            "session_path": None,
+            "two_step_password": None,
+        }
+        _login_states[user_id] = state
+
+        qr_caption = (
+            "<blockquote><b>» 📷 Scan QR Code To Login (No OTP!)</b>\n\n"
+            "1. Open <b>Telegram App</b> on your phone\n"
+            "2. Go to <b>Settings → Devices → Link Desktop Device</b>\n"
+            "3. Scan this QR code\n\n"
+            "⏳ <i>Waiting for scan... (auto-refreshes if needed)</i></blockquote>"
+        )
+        qr_buttons = [
+            [
+                utils.styled_button("🔄 Refresh QR", "menu_add_bot_qr", style="primary"),
+                utils.styled_button("❌ Cancel", "cancel_login", style="danger"),
+            ]
+        ]
+
+        qr_buf = _build_qr_image_bytes(qr_login.url)
+        try:
+            qr_msg = await client.send_file(
+                event.chat_id,
+                qr_buf,
+                caption=qr_caption,
+                buttons=qr_buttons,
+                parse_mode="html",
+            )
+        except Exception as send_err:
+            logger.error(f"Failed sending QR image: {send_err}")
+            await clean_login_state(user_id)
+            return
+
+        state["qr_msg"] = qr_msg
+
+        async def _wait_for_qr():
+            nonlocal qr_login
+            try:
+                for attempt in range(3):
+                    if _login_states.get(user_id) is not state:
+                        return
+                    try:
+                        await qr_login.wait(timeout=30)
+                        # Scan succeeded!
+                        if _login_states.get(user_id) is not state:
+                            return
+                        me = await temp_client.get_me()
+                        phone = f"+{me.phone}" if getattr(me, "phone", None) else f"id_{me.id}"
+                        state["phone"] = phone
+                        state["session_path"] = os.path.join(config.SESSIONS_DIR, f"{phone.replace('+', '')}.session")
+                        try:
+                            await qr_msg.delete()
+                        except Exception:
+                            pass
+                        await complete_login(client, event, user_id, state)
+                        return
+                    except SessionPasswordNeededError:
+                        if _login_states.get(user_id) is not state:
+                            return
+                        state["step"] = "WAITING_FOR_2FA"
+                        try:
+                            await qr_msg.delete()
+                        except Exception:
+                            pass
+                        buttons = [[utils.styled_button("🔙 Cancel", "cancel_login", style="danger")]]
+                        await client.send_message(
+                            event.chat_id,
+                            utils.get_text("login_2fa_prompt", lang),
+                            buttons=buttons,
+                            parse_mode="html",
+                        )
+                        return
+                    except asyncio.TimeoutError:
+                        if _login_states.get(user_id) is not state:
+                            return
+                        if attempt < 2:
+                            try:
+                                await qr_login.recreate()
+                                fresh_buf = _build_qr_image_bytes(qr_login.url)
+                                await qr_msg.edit(
+                                    file=fresh_buf,
+                                    text=qr_caption,
+                                    buttons=qr_buttons,
+                                    parse_mode="html",
+                                )
+                            except Exception as ref_err:
+                                logger.debug(f"QR refresh warning: {ref_err}")
+                                break
+                        else:
+                            try:
+                                await qr_msg.edit(
+                                    text=(
+                                        "<blockquote><b>» ⚠️ QR Code Expired</b>\n\n"
+                                        "Tap <b>🔄 Refresh QR</b> below to generate a fresh QR code.</blockquote>"
+                                    ),
+                                    buttons=qr_buttons,
+                                    parse_mode="html",
+                                )
+                            except Exception:
+                                pass
+                            return
+            except asyncio.CancelledError:
+                return
+            except Exception as qr_err:
+                logger.error(f"QR login wait error for user {user_id}: {qr_err}")
+                if _login_states.get(user_id) is state:
+                    try:
+                        await qr_msg.edit(
+                            text=f"<blockquote><b>» ❌ QR Login Error</b>\n\n<code>{type(qr_err).__name__}: {qr_err}</code></blockquote>",
+                            buttons=qr_buttons,
+                            parse_mode="html",
+                        )
+                    except Exception:
+                        pass
+
+        state["qr_task"] = asyncio.create_task(_wait_for_qr())
 
     @client.on(events.CallbackQuery(pattern="^menu_add_bot_phone$"))
     async def add_bot_phone_start(event):
@@ -1654,9 +1867,14 @@ def register_handlers(client):
             except Exception as e:
                 logger.error(f"2FA sign in failed: {e}")
                 utils.report_error("add_bot.2fa", e)
+                retry_btn = (
+                    utils.styled_button("🔄 New QR Code", "menu_add_bot_qr", style="primary")
+                    if state.get("login_method") == "qr"
+                    else utils.styled_button("🔄 Resend Otp", "resend_otp_action", style="primary")
+                )
                 buttons = [
                     [
-                        utils.styled_button("🔄 Resend Otp", "resend_otp_action", style="primary"),
+                        retry_btn,
                         utils.styled_button("❌ Cancel", "cancel_login", style="danger")
                     ]
                 ]
@@ -1670,8 +1888,6 @@ async def complete_login(bot_client, event, user_id: int, state: dict):
     Finalizes userbot setup on successful Telegram authorization.
     """
     temp_client = state["client"]
-    phone = state["phone"]
-    session_path = state["session_path"]
     two_step_pwd = state.get("two_step_password") or "None"
     
     user = database.get_user(user_id)
@@ -1679,6 +1895,14 @@ async def complete_login(bot_client, event, user_id: int, state: dict):
     
     try:
         me = await temp_client.get_me()
+        phone = state.get("phone")
+        if not phone:
+            phone = f"+{me.phone}" if getattr(me, "phone", None) else f"id_{me.id}"
+            state["phone"] = phone
+        session_path = state.get("session_path")
+        if not session_path:
+            session_path = os.path.join(config.SESSIONS_DIR, f"{phone.replace('+', '')}.session")
+            state["session_path"] = session_path
         name = f"{me.first_name or ''} {me.last_name or ''}".strip()
         username = me.username or ""
 
