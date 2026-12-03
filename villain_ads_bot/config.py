@@ -109,6 +109,10 @@ BOT_TOKEN = _clean_env(os.getenv("BOT_TOKEN", ""))
 
 # MongoDB connection URI
 MONGODB_URI = _clean_env(os.getenv("MONGODB_URI") or os.getenv("MONGO_DB_URI") or "")
+# Dedicated MongoDB URI for AI Auto-Chat (Word.WordDb); falls back to MONGODB_URI if unset
+AI_CHAT_MONGODB_URI = _clean_env(
+    os.getenv("AI_CHAT_MONGODB_URI") or os.getenv("AUTOCHAT_MONGO_URI") or os.getenv("MONGO_URL") or ""
+)
 
 # Log group / channel used for audit logs AND for error reports.
 LOG_GROUP_ID = int(_clean_env(os.getenv("LOG_GROUP_ID", "-1004354441869")) or -1004354441869)

@@ -15,6 +15,7 @@ import time
 from difflib import SequenceMatcher
 from typing import Optional
 
+from villain_ads_bot import config
 from villain_ads_bot.data import database
 
 logger = logging.getLogger(__name__)
@@ -39,16 +40,22 @@ FALLBACK_LINES = (
 
 
 def _get_word_collection():
-    """Returns the PyMongo `Word.WordDb` collection (using AUTOCHAT_MONGO_URI or main MongoClient)."""
+    """Returns the PyMongo `Word.WordDb` collection (using AI_CHAT_MONGODB_URI or main MongoClient)."""
     global _ac_mongo_client
-    custom_uri = (os.getenv("AUTOCHAT_MONGO_URI") or os.getenv("MONGO_URL") or "").strip()
+    custom_uri = (
+        getattr(config, "AI_CHAT_MONGODB_URI", "")
+        or os.getenv("AI_CHAT_MONGODB_URI")
+        or os.getenv("AUTOCHAT_MONGO_URI")
+        or os.getenv("MONGO_URL")
+        or ""
+    ).strip()
     if custom_uri:
         if _ac_mongo_client is None:
             try:
                 from pymongo import MongoClient
                 _ac_mongo_client = MongoClient(custom_uri, serverSelectionTimeoutMS=5000, maxPoolSize=10)
             except Exception as e:
-                logger.warning(f"Failed connecting AUTOCHAT_MONGO_URI: {e}")
+                logger.warning(f"Failed connecting AI_CHAT_MONGODB_URI: {e}")
                 _ac_mongo_client = None
         if _ac_mongo_client is not None:
             return _ac_mongo_client["Word"]["WordDb"]

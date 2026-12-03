@@ -745,27 +745,32 @@ async def render_auto_reply_menu(event, phone: str, user_id: int):
     mode_display = "📚 Multiple (Rotational)" if mode == "multiple" else "💬 Single (Normal)"
     single_status = "✅ <b>Set</b>" if single_msg else "❌ <b>Empty</b>"
     multiple_status = f"✅ <b>Set ({len(multi_msgs)} Msgs)</b>" if multi_msgs else "❌ <b>Empty</b>"
+    ai_status = "🟢 <b>ON</b>" if settings.get("autochat_enabled", False) else "🔴 <b>OFF</b>"
     
     lines = [
-        "<b>» 💬 Group Tag Auto-Reply Settings</b>",
+        "<b>» 💬 Auto-Chat & Tag Reply Settings</b>",
         "",
         f"👤 <b>Userbot :</b> <b>{name}</b>",
         "",
-        f"• <b>Current Mode :</b> <b>{mode_display}</b>",
-        f"• <b>Single Reply :</b> {single_status}",
-        f"• <b>Multiple Replies :</b> {multiple_status}",
+        f"• <b>Manual Mode :</b> <b>{mode_display}</b>",
+        f"• <b>Manual Single :</b> {single_status}",
+        f"• <b>Manual Multiple :</b> {multiple_status}",
+        f"• <b>🤖 AI Auto-Chat (MongoDB) :</b> {ai_status}",
         "",
-        "💡 <i>How To Set Multiple Replies : Click 'Set Multiple Replies' And Send Messages Separated By Commas (<code>,</code>).</i>"
+        "💡 <i>Choose <b>Manual</b> for fixed/rotational replies, or <b>🤖 AI Auto-Chat (MongoDB)</b> for smart natural chatting!</i>"
     ]
     text = "\n".join(f"<blockquote>{l}</blockquote>" if l.strip() else "" for l in lines)
     
     buttons = [
         [
-            utils.styled_button("💬 Set Single Reply", f"set_single_reply_{phone}", style="primary"),
-            utils.styled_button("📚 Set Multiple Replies", f"set_multi_reply_{phone}", style="primary")
+            utils.styled_button("🤖 AI Auto-Chat (MongoDB)", f"extra_autochat_menu_{phone}", style="success")
         ],
         [
-            utils.styled_button(f"🔄 Mode : {mode.upper()}", f"toggle_reply_mode_{phone}", style="primary")
+            utils.styled_button("💬 Manual Single", f"set_single_reply_{phone}", style="primary"),
+            utils.styled_button("📚 Manual Multiple", f"set_multi_reply_{phone}", style="primary")
+        ],
+        [
+            utils.styled_button(f"🔄 Manual Mode : {mode.upper()}", f"toggle_reply_mode_{phone}", style="primary")
         ],
         [
             utils.styled_button("🔙 Back To Dashboard", f"select_bot_{phone}", style="danger")
@@ -1923,7 +1928,7 @@ def register_handlers(client):
         )
         buttons = [
             [utils.styled_button("📢 Create & Link Profile Channel", "all_slots_extra_create_chan", style="success")],
-            [utils.styled_button("💬 Auto-Chatting (MongoDB)", "all_slots_autochat_menu", style="primary")],
+            [utils.styled_button("🤖 AI Auto-Chat (MongoDB)", "all_slots_autochat_menu", style="primary")],
             [utils.styled_button("🔙 Back To All Slots", "menu_all_slots", style="danger")],
         ]
         try:
@@ -1999,7 +2004,7 @@ def register_handlers(client):
         )
         buttons = [
             [utils.styled_button("📢 Create & Link Profile Channel", f"extra_create_chan_{phone}", style="success")],
-            [utils.styled_button("💬 Auto-Chatting (MongoDB)", f"extra_autochat_menu_{phone}", style="primary")],
+            [utils.styled_button("🤖 AI Auto-Chat (MongoDB)", f"extra_autochat_menu_{phone}", style="primary")],
             [utils.styled_button("🔙 Back To Dashboard", f"select_bot_{phone}", style="danger")],
         ]
         try:
@@ -2077,15 +2082,15 @@ def register_handlers(client):
         st_lbl = "🟢 ON" if any_on else "🔴 OFF"
         lrn_lbl = "🟢 ON" if any_learn else "🔴 OFF"
         text = (
-            f"<blockquote><b>» 💬 MongoDB Auto-Chatting (All Slots)</b>\n\n"
+            f"<blockquote><b>» 🤖 AI Auto-Chat (MongoDB) — All Slots</b>\n\n"
             f"• <b>Status :</b> {st_lbl}\n"
             f"• <b>Interval :</b> <code>{sample_int}s</code> (~{max(1, sample_int // 60)}m)\n"
             f"• <b>Auto-Learn From Groups :</b> {lrn_lbl}\n"
-            f"• <b>MongoDB Brain (Word.WordDb) :</b> <code>{word_cnt:,}</code> replies</blockquote>"
+            f"• <b>AI Brain (Word.WordDb) :</b> <code>{word_cnt:,}</code> replies</blockquote>"
         )
         buttons = [
             [
-                utils.styled_button(f"💬 Auto-Chat: {st_lbl}", "all_slots_tgl_autochat", style="success" if any_on else "primary"),
+                utils.styled_button(f"🤖 AI Auto-Chat: {st_lbl}", "all_slots_tgl_autochat", style="success" if any_on else "primary"),
                 utils.styled_button(f"🧠 Auto-Learn: {lrn_lbl}", "all_slots_tgl_ac_learn", style="primary"),
             ],
             [
@@ -2095,7 +2100,10 @@ def register_handlers(client):
                 utils.styled_button("10m", "all_slots_ac_int_600", style="primary"),
                 utils.styled_button("30m", "all_slots_ac_int_1800", style="primary"),
             ],
-            [utils.styled_button("🔙 Back To Extra Features", "all_slots_extra_features", style="danger")],
+            [
+                utils.styled_button("💬 Manual Reply Settings", "all_slots_set_auto_reply", style="primary"),
+                utils.styled_button("🔙 Dashboard", "menu_all_slots", style="danger"),
+            ],
         ]
         try:
             await event.edit(text, buttons=buttons, parse_mode="html")
@@ -2154,15 +2162,15 @@ def register_handlers(client):
         st_lbl = "🟢 ON" if is_on else "🔴 OFF"
         lrn_lbl = "🟢 ON" if learn_on else "🔴 OFF"
         text = (
-            f"<blockquote><b>» 💬 MongoDB Auto-Chatting ({phone})</b>\n\n"
+            f"<blockquote><b>» 🤖 AI Auto-Chat (MongoDB) — {phone}</b>\n\n"
             f"• <b>Status :</b> {st_lbl}\n"
             f"• <b>Interval :</b> <code>{cur_int}s</code> (~{max(1, cur_int // 60)}m)\n"
             f"• <b>Auto-Learn From Groups :</b> {lrn_lbl}\n"
-            f"• <b>MongoDB Brain (Word.WordDb) :</b> <code>{word_cnt:,}</code> replies</blockquote>"
+            f"• <b>AI Brain (Word.WordDb) :</b> <code>{word_cnt:,}</code> replies</blockquote>"
         )
         buttons = [
             [
-                utils.styled_button(f"💬 Auto-Chat: {st_lbl}", f"extra_tgl_autochat_{phone}", style="success" if is_on else "primary"),
+                utils.styled_button(f"🤖 AI Auto-Chat: {st_lbl}", f"extra_tgl_autochat_{phone}", style="success" if is_on else "primary"),
                 utils.styled_button(f"🧠 Auto-Learn: {lrn_lbl}", f"extra_tgl_ac_learn_{phone}", style="primary"),
             ],
             [
@@ -2172,7 +2180,10 @@ def register_handlers(client):
                 utils.styled_button("10m", f"extra_ac_int_{phone}_600", style="primary"),
                 utils.styled_button("30m", f"extra_ac_int_{phone}_1800", style="primary"),
             ],
-            [utils.styled_button("🔙 Back To Extra Features", f"extra_features_{phone}", style="danger")],
+            [
+                utils.styled_button("💬 Manual Reply Settings", f"set_auto_reply_{phone}", style="primary"),
+                utils.styled_button("🔙 Dashboard", f"select_bot_{phone}", style="danger"),
+            ],
         ]
         try:
             await event.edit(text, buttons=buttons, parse_mode="html")
@@ -2633,25 +2644,31 @@ def register_handlers(client):
         modes = [s.get("settings", {}).get("auto_reply_mode", "single") for s in sessions]
         mode = "multiple" if (modes and all(m == "multiple" for m in modes)) else "single"
         mode_display = "📚 Multiple (Rotational)" if mode == "multiple" else "💬 Single (Normal)"
+        ai_on = any(s.get("settings", {}).get("autochat_enabled", False) for s in sessions)
+        ai_status = "🟢 <b>ON</b>" if ai_on else "🔴 <b>OFF</b>"
         
         lines = [
-            "<b>» 💬 Group Tag Auto-Reply Settings (All Userbots)</b>",
+            "<b>» 💬 Auto-Chat & Tag Reply Settings (All Userbots)</b>",
             "",
-            "Configure Group Tag/Mention Responses For All Userbots Simultaneously:",
+            "Choose Manual Replies Or 🤖 AI Auto-Chat (MongoDB) For All Userbots:",
             "",
-            f"• <b>Current Mode :</b> <b>{mode_display}</b>",
+            f"• <b>Manual Mode :</b> <b>{mode_display}</b>",
+            f"• <b>🤖 AI Auto-Chat (MongoDB) :</b> {ai_status}",
             f"• <b>Configured Userbots :</b> <b>{total_bots}</b>",
             "",
-            "💡 <i>How To Set Multiple Replies : Click 'Set Multiple Replies (All)' And Send Messages Separated By Commas (<code>,</code>).</i>"
+            "💡 <i>Use <b>Manual</b> for fixed/rotational replies, or <b>🤖 AI Auto-Chat (MongoDB)</b> for smart natural chatting!</i>"
         ]
         text = "\n".join(f"<blockquote>{l}</blockquote>" if l.strip() else "" for l in lines)
         buttons = [
             [
-                utils.styled_button("💬 Set Single Reply (All)", "all_slots_set_single_reply", style="primary"),
-                utils.styled_button("📚 Set Multiple Replies (All)", "all_slots_set_multi_reply", style="primary")
+                utils.styled_button("🤖 AI Auto-Chat (MongoDB) (All)", "all_slots_autochat_menu", style="success")
             ],
             [
-                utils.styled_button(f"🔄 Mode : {mode.upper()} (All)", "all_slots_toggle_reply_mode", style="primary")
+                utils.styled_button("💬 Manual Single (All)", "all_slots_set_single_reply", style="primary"),
+                utils.styled_button("📚 Manual Multiple (All)", "all_slots_set_multi_reply", style="primary")
+            ],
+            [
+                utils.styled_button(f"🔄 Manual Mode : {mode.upper()} (All)", "all_slots_toggle_reply_mode", style="primary")
             ],
             [
                 utils.styled_button("🔙 Back To Dashboard", "menu_all_slots", style="danger")
