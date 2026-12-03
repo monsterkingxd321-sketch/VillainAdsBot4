@@ -982,7 +982,9 @@ def register_handlers(client):
         except Exception:
             pass
 
-        candidates = config.get_api_candidates()
+        candidates = config.get_all_api_pairs(include_env=True)
+        if not candidates and config.API_ID and config.API_HASH:
+            candidates = [(config.API_ID, config.API_HASH)]
         qr_proxy = proxy_tool.get_default_proxy()
         qr_kwargs = {}
         if qr_proxy:
@@ -994,33 +996,38 @@ def register_handlers(client):
         qr_login = None
         last_err = None
 
-        for api_id, api_hash in candidates:
-            cand = None
-            try:
-                cand = TelegramClient(
-                    StringSession(),
-                    api_id,
-                    api_hash,
-                    device_model="VillainAdsBot Desktop",
-                    system_version="Windows 11",
-                    app_version="4.16.8 x64",
-                    connection_retries=2,
-                    retry_delay=1,
-                    timeout=10,
-                    **qr_kwargs,
-                )
-                await asyncio.wait_for(cand.connect(), timeout=12.0)
-                qr_login = await asyncio.wait_for(cand.qr_login(), timeout=12.0)
-                temp_client = cand
+        # Try with configured proxy first (if any), then fall back to direct connection
+        proxy_attempts = [qr_kwargs, {}] if qr_kwargs else [{}]
+        for p_kwargs in proxy_attempts:
+            for api_id, api_hash in candidates:
+                cand = None
+                try:
+                    cand = TelegramClient(
+                        StringSession(),
+                        api_id,
+                        api_hash,
+                        device_model="VillainAdsBot Desktop",
+                        system_version="Windows 11",
+                        app_version="4.16.8 x64",
+                        connection_retries=2,
+                        retry_delay=1,
+                        timeout=10,
+                        **p_kwargs,
+                    )
+                    await asyncio.wait_for(cand.connect(), timeout=12.0)
+                    qr_login = await asyncio.wait_for(cand.qr_login(), timeout=12.0)
+                    temp_client = cand
+                    break
+                except Exception as e:
+                    last_err = e
+                    logger.warning(f"QR login init failed for API {api_id}: {e}")
+                    if cand:
+                        try:
+                            await cand.disconnect()
+                        except Exception:
+                            pass
+            if temp_client and qr_login:
                 break
-            except Exception as e:
-                last_err = e
-                logger.warning(f"QR login init failed for API {api_id}: {e}")
-                if cand:
-                    try:
-                        await cand.disconnect()
-                    except Exception:
-                        pass
 
         if not temp_client or not qr_login:
             err_msg = f"<blockquote><b>» ❌ QR Login Failed</b>\n\nCould not generate QR code: <code>{type(last_err).__name__ if last_err else 'UnknownError'}</code></blockquote>"
@@ -1070,6 +1077,14 @@ def register_handlers(client):
         except Exception as send_err:
             logger.error(f"Failed sending QR image: {send_err}")
             await clean_login_state(user_id)
+            try:
+                await event.edit(
+                    f"<blockquote><b>» ❌ QR Send Failed</b>\n\n<code>{type(send_err).__name__}: {send_err}</code></blockquote>",
+                    buttons=[[utils.styled_button("🔄 Try Again", "menu_add_bot_qr", style="primary")], [utils.styled_button("🔙 Back", "menu_add_bot", style="danger")]],
+                    parse_mode="html",
+                )
+            except Exception:
+                pass
             return
 
         state["qr_msg"] = qr_msg
