@@ -735,46 +735,77 @@ async def render_auto_reply_menu(event, phone: str, user_id: int):
     if not sess or not is_session_owner_or_admin(sess, getattr(event, "sender_id", user_id)):
         await show_bot_dashboard(event, phone, user_id, flash_message="<blockquote><b>» ❌ Session Not Found.</b></blockquote>")
         return
-        
+
     settings = sess.get("settings", {}) if sess else {}
+    is_on = bool(settings.get("auto_reply", False))
     mode = settings.get("auto_reply_mode", "single")
+    if mode not in ("single", "multiple", "ai"):
+        mode = "single"
     single_msg = settings.get("auto_reply_msg")
     multi_msgs = settings.get("auto_reply_messages", [])
+    ac_interval = int(settings.get("autochat_interval", 300) or 300)
+    ac_learn = bool(settings.get("autochat_learn", True))
     name = sess.get("name") or "UserBot"
-    
-    mode_display = "📚 Multiple (Rotational)" if mode == "multiple" else "💬 Single (Normal)"
+
+    mode_labels = {
+        "single": "💬 Single (Normal)",
+        "multiple": "📚 Multiple (Rotational)",
+        "ai": "🤖 AI (MongoDB)",
+    }
+    state_label = "🟢 <b>ON</b>" if is_on else "🔴 <b>OFF</b>"
     single_status = "✅ <b>Set</b>" if single_msg else "❌ <b>Empty</b>"
     multiple_status = f"✅ <b>Set ({len(multi_msgs)} Msgs)</b>" if multi_msgs else "❌ <b>Empty</b>"
-    ai_status = "🟢 <b>ON</b>" if settings.get("autochat_enabled", False) else "🔴 <b>OFF</b>"
-    
+
     lines = [
-        "<b>» 💬 Auto-Chat & Tag Reply Settings</b>",
+        "<b>» 💬 Set Auto-Reply & AI Chat</b>",
         "",
         f"👤 <b>Userbot :</b> <b>{name}</b>",
+        f"⚡ <b>Status :</b> {state_label}",
+        f"🎯 <b>Active Mode :</b> <b>{mode_labels[mode]}</b>",
         "",
-        f"• <b>Manual Mode :</b> <b>{mode_display}</b>",
-        f"• <b>Manual Single :</b> {single_status}",
-        f"• <b>Manual Multiple :</b> {multiple_status}",
-        f"• <b>🤖 AI Auto-Chat (MongoDB) :</b> {ai_status}",
+        f"• <b>Single Reply :</b> {single_status}",
+        f"• <b>Multiple Replies :</b> {multiple_status}",
+        f"• <b>🤖 AI (MongoDB) :</b> Interval <code>{ac_interval}s</code> | Learn {'🧠 ON' if ac_learn else 'OFF'}",
         "",
-        "💡 <i>Choose <b>Manual</b> for fixed/rotational replies, or <b>🤖 AI Auto-Chat (MongoDB)</b> for smart natural chatting!</i>"
+        "💡 <i>Toggle Auto-Reply ON/OFF and select <b>Single</b>, <b>Multiple</b>, or <b>AI (MongoDB)</b> mode below!</i>",
     ]
     text = "\n".join(f"<blockquote>{l}</blockquote>" if l.strip() else "" for l in lines)
-    
+
     buttons = [
         [
-            utils.styled_button("🤖 AI Auto-Chat (MongoDB)", f"extra_autochat_menu_{phone}", style="success")
+            utils.styled_button(
+                f"{'🟢' if is_on else '🔴'} Auto-Reply : {'ON' if is_on else 'OFF'}",
+                f"ar_toggle_{phone}",
+                style="success" if is_on else "danger",
+            )
         ],
         [
-            utils.styled_button("💬 Manual Single", f"set_single_reply_{phone}", style="primary"),
-            utils.styled_button("📚 Manual Multiple", f"set_multi_reply_{phone}", style="primary")
+            utils.styled_button(
+                f"{'✅ ' if mode == 'single' else ''}💬 Single",
+                f"set_reply_mode_{phone}_single",
+                style="success" if mode == "single" else "primary",
+            ),
+            utils.styled_button(
+                f"{'✅ ' if mode == 'multiple' else ''}📚 Multiple",
+                f"set_reply_mode_{phone}_multiple",
+                style="success" if mode == "multiple" else "primary",
+            ),
+            utils.styled_button(
+                f"{'✅ ' if mode == 'ai' else ''}🤖 AI (MongoDB)",
+                f"set_reply_mode_{phone}_ai",
+                style="success" if mode == "ai" else "primary",
+            ),
         ],
         [
-            utils.styled_button(f"🔄 Manual Mode : {mode.upper()}", f"toggle_reply_mode_{phone}", style="primary")
+            utils.styled_button("💬 Set Single Reply", f"set_single_reply_{phone}", style="primary"),
+            utils.styled_button("📚 Set Multiple Replies", f"set_multi_reply_{phone}", style="primary"),
+        ],
+        [
+            utils.styled_button("⚙️ AI Settings (Interval & Learn)", f"extra_autochat_menu_{phone}", style="primary")
         ],
         [
             utils.styled_button("🔙 Back To Dashboard", f"select_bot_{phone}", style="danger")
-        ]
+        ],
     ]
     try:
         await event.edit(text, buttons=buttons)
@@ -795,7 +826,9 @@ def register_handlers(client):
         any_reply_on = any(s.get("settings", {}).get("auto_reply", False) for s in sessions)
         target_state = not any_reply_on
         for s in sessions:
-            s.setdefault("settings", {})["auto_reply"] = target_state
+            st = s.setdefault("settings", {})
+            st["auto_reply"] = target_state
+            st["autochat_enabled"] = target_state and (st.get("auto_reply_mode", "single") == "ai")
             database.save_session(s)
             userbot_manager.reload_bot_settings(s["phone"])
         word = "ENABLED" if target_state else "DISABLED"
@@ -1923,12 +1956,10 @@ def register_handlers(client):
             return
         text = (
             "<blockquote><b>» ✨ Extra Features (All Userbots)</b>\n\n"
-            "• <b>📢 Create & Link Profile Channel :</b> Create public channels on all running bots, assign public links, link to profiles, and copy messages.\n"
-            "• <b>💬 Auto-Chatting (MongoDB) :</b> Keep groups alive automatically using your shared <code>Word.WordDb</code> MongoDB brain + auto-learn!</blockquote>"
+            "• <b>📢 Create & Link Profile Channel :</b> Create public channels on all running bots, assign public links, link to profiles, and copy messages.</blockquote>"
         )
         buttons = [
             [utils.styled_button("📢 Create & Link Profile Channel", "all_slots_extra_create_chan", style="success")],
-            [utils.styled_button("🤖 AI Auto-Chat (MongoDB)", "all_slots_autochat_menu", style="primary")],
             [utils.styled_button("🔙 Back To All Slots", "menu_all_slots", style="danger")],
         ]
         try:
@@ -1999,12 +2030,10 @@ def register_handlers(client):
             return
         text = (
             f"<blockquote><b>» ✨ Extra Features ({phone})</b>\n\n"
-            "• <b>📢 Create & Link Profile Channel :</b> Create a public channel, assign a public link, attach to profile, and copy messages.\n"
-            "• <b>💬 Auto-Chatting (MongoDB) :</b> Natural time-to-time group chatting & smart replies via shared <code>Word.WordDb</code> MongoDB!</blockquote>"
+            "• <b>📢 Create & Link Profile Channel :</b> Create a public channel, assign a public link, attach to profile, and copy messages.</blockquote>"
         )
         buttons = [
             [utils.styled_button("📢 Create & Link Profile Channel", f"extra_create_chan_{phone}", style="success")],
-            [utils.styled_button("🤖 AI Auto-Chat (MongoDB)", f"extra_autochat_menu_{phone}", style="primary")],
             [utils.styled_button("🔙 Back To Dashboard", f"select_bot_{phone}", style="danger")],
         ]
         try:
@@ -2101,7 +2130,7 @@ def register_handlers(client):
                 utils.styled_button("30m", "all_slots_ac_int_1800", style="primary"),
             ],
             [
-                utils.styled_button("💬 Manual Reply Settings", "all_slots_set_auto_reply", style="primary"),
+                utils.styled_button("💬 Auto-Reply Menu", "all_slots_set_auto_reply", style="primary"),
                 utils.styled_button("🔙 Dashboard", "menu_all_slots", style="danger"),
             ],
         ]
@@ -2116,10 +2145,16 @@ def register_handlers(client):
         any_on = any(s.get("settings", {}).get("autochat_enabled", False) for s in sessions)
         new_val = not any_on
         for s in sessions:
-            s.setdefault("settings", {})["autochat_enabled"] = new_val
+            st = s.setdefault("settings", {})
+            st["autochat_enabled"] = new_val
+            if new_val:
+                st["auto_reply"] = True
+                st["auto_reply_mode"] = "ai"
+            elif st.get("auto_reply_mode") == "ai":
+                st["auto_reply"] = False
             database.save_session(s)
             userbot_manager.reload_bot_settings(s.get("phone", ""))
-        await event.answer(f"💬 Auto-Chatting {'Enabled' if new_val else 'Disabled'} for all!")
+        await event.answer(f"🤖 AI Auto-Chat {'Enabled' if new_val else 'Disabled'} for all!")
         await all_slots_autochat_menu_callback(event)
 
     @client.on(events.CallbackQuery(pattern="^all_slots_tgl_ac_learn$"))
@@ -2181,7 +2216,7 @@ def register_handlers(client):
                 utils.styled_button("30m", f"extra_ac_int_{phone}_1800", style="primary"),
             ],
             [
-                utils.styled_button("💬 Manual Reply Settings", f"set_auto_reply_{phone}", style="primary"),
+                utils.styled_button("💬 Auto-Reply Menu", f"set_auto_reply_{phone}", style="primary"),
                 utils.styled_button("🔙 Dashboard", f"select_bot_{phone}", style="danger"),
             ],
         ]
@@ -2196,11 +2231,17 @@ def register_handlers(client):
         sess = database.get_session(phone)
         if not sess:
             return
-        cur = bool(sess.get("settings", {}).get("autochat_enabled", False))
-        sess.setdefault("settings", {})["autochat_enabled"] = not cur
+        st = sess.setdefault("settings", {})
+        new_val = not bool(st.get("autochat_enabled", False))
+        st["autochat_enabled"] = new_val
+        if new_val:
+            st["auto_reply"] = True
+            st["auto_reply_mode"] = "ai"
+        elif st.get("auto_reply_mode") == "ai":
+            st["auto_reply"] = False
         database.save_session(sess)
         userbot_manager.reload_bot_settings(phone)
-        await event.answer(f"💬 Auto-Chatting {'Enabled' if not cur else 'Disabled'}!")
+        await event.answer(f"🤖 AI Auto-Chat {'Enabled' if new_val else 'Disabled'}!")
         await extra_autochat_menu_callback(event)
 
     @client.on(events.CallbackQuery(pattern=r"^extra_tgl_ac_learn_(.+)$"))
@@ -2636,43 +2677,71 @@ def register_handlers(client):
     @client.on(events.CallbackQuery(pattern="^all_slots_set_auto_reply$"))
     async def all_slots_set_auto_reply_callback(event):
         user_id = _admin_impersonation.get(event.sender_id, event.sender_id)
-        user = database.get_user(user_id) if user_id != "__ALL__" else None
-        lang = user.get("language", "en") if user else "en"
-        
         sessions = get_effective_sessions(event.sender_id)
         total_bots = len(sessions)
+        any_on = any(s.get("settings", {}).get("auto_reply", False) for s in sessions)
         modes = [s.get("settings", {}).get("auto_reply_mode", "single") for s in sessions]
-        mode = "multiple" if (modes and all(m == "multiple" for m in modes)) else "single"
-        mode_display = "📚 Multiple (Rotational)" if mode == "multiple" else "💬 Single (Normal)"
-        ai_on = any(s.get("settings", {}).get("autochat_enabled", False) for s in sessions)
-        ai_status = "🟢 <b>ON</b>" if ai_on else "🔴 <b>OFF</b>"
-        
+        if modes and all(m == "ai" for m in modes):
+            mode = "ai"
+        elif modes and all(m == "multiple" for m in modes):
+            mode = "multiple"
+        elif modes and all(m == "single" for m in modes):
+            mode = "single"
+        else:
+            mode = modes[0] if modes and modes[0] in ("single", "multiple", "ai") else "single"
+
+        mode_labels = {
+            "single": "💬 Single (Normal)",
+            "multiple": "📚 Multiple (Rotational)",
+            "ai": "🤖 AI (MongoDB)",
+        }
+        state_label = "🟢 <b>ON</b>" if any_on else "🔴 <b>OFF</b>"
+
         lines = [
-            "<b>» 💬 Auto-Chat & Tag Reply Settings (All Userbots)</b>",
+            "<b>» 💬 Set Auto-Reply & AI Chat (All Userbots)</b>",
             "",
-            "Choose Manual Replies Or 🤖 AI Auto-Chat (MongoDB) For All Userbots:",
+            f"⚡ <b>Status :</b> {state_label}",
+            f"🎯 <b>Active Mode :</b> <b>{mode_labels[mode]}</b>",
+            f"📱 <b>Configured Userbots :</b> <b>{total_bots}</b>",
             "",
-            f"• <b>Manual Mode :</b> <b>{mode_display}</b>",
-            f"• <b>🤖 AI Auto-Chat (MongoDB) :</b> {ai_status}",
-            f"• <b>Configured Userbots :</b> <b>{total_bots}</b>",
-            "",
-            "💡 <i>Use <b>Manual</b> for fixed/rotational replies, or <b>🤖 AI Auto-Chat (MongoDB)</b> for smart natural chatting!</i>"
+            "💡 <i>Toggle Auto-Reply ON/OFF and select <b>Single</b>, <b>Multiple</b>, or <b>AI (MongoDB)</b> mode for all userbots!</i>",
         ]
         text = "\n".join(f"<blockquote>{l}</blockquote>" if l.strip() else "" for l in lines)
         buttons = [
             [
-                utils.styled_button("🤖 AI Auto-Chat (MongoDB) (All)", "all_slots_autochat_menu", style="success")
+                utils.styled_button(
+                    f"{'🟢' if any_on else '🔴'} Auto-Reply : {'ON' if any_on else 'OFF'} (All)",
+                    "all_slots_ar_toggle",
+                    style="success" if any_on else "danger",
+                )
             ],
             [
-                utils.styled_button("💬 Manual Single (All)", "all_slots_set_single_reply", style="primary"),
-                utils.styled_button("📚 Manual Multiple (All)", "all_slots_set_multi_reply", style="primary")
+                utils.styled_button(
+                    f"{'✅ ' if mode == 'single' else ''}💬 Single",
+                    "all_slots_reply_mode_single",
+                    style="success" if mode == "single" else "primary",
+                ),
+                utils.styled_button(
+                    f"{'✅ ' if mode == 'multiple' else ''}📚 Multiple",
+                    "all_slots_reply_mode_multiple",
+                    style="success" if mode == "multiple" else "primary",
+                ),
+                utils.styled_button(
+                    f"{'✅ ' if mode == 'ai' else ''}🤖 AI (MongoDB)",
+                    "all_slots_reply_mode_ai",
+                    style="success" if mode == "ai" else "primary",
+                ),
             ],
             [
-                utils.styled_button(f"🔄 Manual Mode : {mode.upper()} (All)", "all_slots_toggle_reply_mode", style="primary")
+                utils.styled_button("💬 Set Single (All)", "all_slots_set_single_reply", style="primary"),
+                utils.styled_button("📚 Set Multiple (All)", "all_slots_set_multi_reply", style="primary"),
+            ],
+            [
+                utils.styled_button("⚙️ AI Settings (Interval & Learn)", "all_slots_autochat_menu", style="primary")
             ],
             [
                 utils.styled_button("🔙 Back To Dashboard", "menu_all_slots", style="danger")
-            ]
+            ],
         ]
         try:
             await event.edit(text, buttons=buttons)
@@ -2713,19 +2782,56 @@ def register_handlers(client):
             await event.answer()
         except Exception:
             pass
-        user_id = _admin_impersonation.get(event.sender_id, event.sender_id)
         sessions = get_effective_sessions(event.sender_id)
         if not sessions:
             await event.answer("⚠️ No slots found.", alert=True)
             return
         modes = [s.get("settings", {}).get("auto_reply_mode", "single") for s in sessions]
-        current_mode = "multiple" if (modes and all(m == "multiple" for m in modes)) else "single"
-        new_mode = "single" if current_mode == "multiple" else "multiple"
+        cur = modes[0] if modes else "single"
+        cycle = {"single": "multiple", "multiple": "ai", "ai": "single"}
+        new_mode = cycle.get(cur, "single")
         for s in sessions:
-            s.setdefault("settings", {})["auto_reply_mode"] = new_mode
+            st = s.setdefault("settings", {})
+            st["auto_reply_mode"] = new_mode
+            st["autochat_enabled"] = (new_mode == "ai") and bool(st.get("auto_reply", False))
             database.save_session(s)
             if userbot_manager.is_bot_running(s["phone"]):
                 userbot_manager.reload_bot_settings(s["phone"])
+        await all_slots_set_auto_reply_callback(event)
+
+    @client.on(events.CallbackQuery(pattern=r"^all_slots_reply_mode_(single|multiple|ai)$"))
+    async def all_slots_reply_mode_select_callback(event):
+        new_mode = event.pattern_match.group(1)
+        sessions = get_effective_sessions(event.sender_id)
+        if not sessions:
+            await event.answer("⚠️ No slots found.", alert=True)
+            return
+        for s in sessions:
+            st = s.setdefault("settings", {})
+            st["auto_reply_mode"] = new_mode
+            st["autochat_enabled"] = (new_mode == "ai") and bool(st.get("auto_reply", False))
+            database.save_session(s)
+            if userbot_manager.is_bot_running(s["phone"]):
+                userbot_manager.reload_bot_settings(s["phone"])
+        await event.answer(f"🎯 Mode set to {new_mode.upper()} for all!")
+        await all_slots_set_auto_reply_callback(event)
+
+    @client.on(events.CallbackQuery(pattern="^all_slots_ar_toggle$"))
+    async def all_slots_ar_toggle_callback(event):
+        sessions = get_effective_sessions(event.sender_id)
+        if not sessions:
+            await event.answer("⚠️ No slots found.", alert=True)
+            return
+        any_on = any(s.get("settings", {}).get("auto_reply", False) for s in sessions)
+        target_state = not any_on
+        for s in sessions:
+            st = s.setdefault("settings", {})
+            st["auto_reply"] = target_state
+            st["autochat_enabled"] = target_state and (st.get("auto_reply_mode", "single") == "ai")
+            database.save_session(s)
+            if userbot_manager.is_bot_running(s["phone"]):
+                userbot_manager.reload_bot_settings(s["phone"])
+        await event.answer(f"💬 Auto-Reply {'ON' if target_state else 'OFF'} for all!")
         await all_slots_set_auto_reply_callback(event)
 
     @client.on(events.CallbackQuery(pattern="^all_slots_toggle_(spam|welcome|add_contact)$"))
@@ -3410,6 +3516,8 @@ def register_handlers(client):
             }
             db_key = key_map[feature]
             settings[db_key] = not settings.get(db_key, False)
+            if feature == "reply":
+                settings["autochat_enabled"] = bool(settings[db_key]) and (settings.get("auto_reply_mode", "single") == "ai")
             database.save_session(sess)
             userbot_manager.reload_bot_settings(phone)
             
@@ -3629,17 +3737,51 @@ def register_handlers(client):
             pass
         phone = event.pattern_match.group(1).strip()
         user_id = event.sender_id
-        
+
         sess = database.get_session(phone)
         if sess and is_session_owner_or_admin(sess, event.sender_id):
             settings = sess.setdefault("settings", {})
             current_mode = settings.get("auto_reply_mode", "single")
-            new_mode = "multiple" if current_mode == "single" else "single"
+            cycle = {"single": "multiple", "multiple": "ai", "ai": "single"}
+            new_mode = cycle.get(current_mode, "single")
             settings["auto_reply_mode"] = new_mode
+            settings["autochat_enabled"] = (new_mode == "ai") and bool(settings.get("auto_reply", False))
             database.save_session(sess)
             userbot_manager.reload_bot_settings(phone)
             userbot_manager.reload_bot_settings(sess.get("session_id", phone))
-            
+
+        await render_auto_reply_menu(event, phone, user_id)
+
+    @client.on(events.CallbackQuery(pattern=r"^set_reply_mode_(.+)_(single|multiple|ai)$"))
+    async def set_reply_mode_callback(event):
+        phone = event.pattern_match.group(1).strip()
+        new_mode = event.pattern_match.group(2).strip()
+        user_id = event.sender_id
+        sess = database.get_session(phone)
+        if sess and is_session_owner_or_admin(sess, event.sender_id):
+            settings = sess.setdefault("settings", {})
+            settings["auto_reply_mode"] = new_mode
+            settings["autochat_enabled"] = (new_mode == "ai") and bool(settings.get("auto_reply", False))
+            database.save_session(sess)
+            userbot_manager.reload_bot_settings(phone)
+            userbot_manager.reload_bot_settings(sess.get("session_id", phone))
+            await event.answer(f"🎯 Mode set to {new_mode.upper()}!")
+        await render_auto_reply_menu(event, phone, user_id)
+
+    @client.on(events.CallbackQuery(pattern=r"^ar_toggle_(.+)$"))
+    async def ar_toggle_callback(event):
+        phone = event.pattern_match.group(1).strip()
+        user_id = event.sender_id
+        sess = database.get_session(phone)
+        if sess and is_session_owner_or_admin(sess, event.sender_id):
+            settings = sess.setdefault("settings", {})
+            new_state = not bool(settings.get("auto_reply", False))
+            settings["auto_reply"] = new_state
+            settings["autochat_enabled"] = new_state and (settings.get("auto_reply_mode", "single") == "ai")
+            database.save_session(sess)
+            userbot_manager.reload_bot_settings(phone)
+            userbot_manager.reload_bot_settings(sess.get("session_id", phone))
+            await event.answer(f"💬 Auto-Reply {'ON' if new_state else 'OFF'}!")
         await render_auto_reply_menu(event, phone, user_id)
 
     @client.on(events.CallbackQuery(pattern=r"^change_name_(.+)$"))

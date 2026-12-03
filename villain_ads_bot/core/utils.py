@@ -297,7 +297,7 @@ def resolve_modes(settings: dict) -> dict:
     if "welcome_mode" not in settings or settings["welcome_mode"] not in ("single", "multiple"):
         multiple = _clean_list(settings.get("welcome_messages"))
         settings["welcome_mode"] = "multiple" if len(multiple) > 1 else "single"
-    if "auto_reply_mode" not in settings or settings["auto_reply_mode"] not in ("single", "multiple"):
+    if "auto_reply_mode" not in settings or settings["auto_reply_mode"] not in ("single", "multiple", "ai"):
         multiple = _clean_list(settings.get("auto_reply_messages")) or _clean_list(settings.get("tag_messages"))
         settings["auto_reply_mode"] = "multiple" if len(multiple) > 1 else "single"
     return settings

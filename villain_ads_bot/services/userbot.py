@@ -4336,7 +4336,7 @@ class UserBot:
                             cutoff = now - 600
                             self.tag_cooldown = {cid: ts for cid, ts in self.tag_cooldown.items() if ts > cutoff}
 
-                        if auto_reply_enabled:
+                        if auto_reply_enabled and current_settings.get("auto_reply_mode", "single") != "ai":
                             DEFAULT_REPLIES = [
                                 "Hello! How can I help you? 😊",
                                 "Hey there! Thanks for reaching out. Please leave a message! 💬",
