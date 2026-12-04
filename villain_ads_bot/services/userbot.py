@@ -1011,16 +1011,24 @@ async def join_channel_detailed(client: TelegramClient, ch: str, extract_addlist
             )
 
             already_filter_id = None
+
             async def _unarchive_peers(peers_list):
                 if not peers_list:
                     return
+                from telethon.tl.functions.folders import EditPeerFoldersRequest
+                from telethon.tl.types import InputFolderPeer
                 try:
-                    from telethon.tl.functions.folders import EditPeerFoldersRequest
-                    from telethon.tl.types import InputFolderPeer
                     fp = [InputFolderPeer(peer=p, folder_id=0) for p in peers_list]
                     await asyncio.wait_for(client(EditPeerFoldersRequest(folder_peers=fp)), timeout=15.0)
-                except Exception as unarch_err:
-                    logger.debug(f"Unarchive note for addlist {slug}: {unarch_err}")
+                except Exception:
+                    for p in peers_list:
+                        try:
+                            await asyncio.wait_for(
+                                client(EditPeerFoldersRequest(folder_peers=[InputFolderPeer(peer=p, folder_id=0)])),
+                                timeout=8.0,
+                            )
+                        except Exception:
+                            pass
 
             if isinstance(invite_res, ChatlistInviteAlready):
                 already_filter_id = getattr(invite_res, "filter_id", None)
@@ -1093,16 +1101,6 @@ async def join_channel_detailed(client: TelegramClient, ch: str, extract_addlist
                             )
                             if isinstance(recheck, ChatlistInviteAlready):
                                 fid = getattr(recheck, "filter_id", None)
-                        except Exception:
-                            pass
-                    if not fid:
-                        try:
-                            from telethon.tl.functions.messages import GetDialogFiltersRequest
-                            filters_res = await asyncio.wait_for(client(GetDialogFiltersRequest()), timeout=15.0)
-                            filters_list = getattr(filters_res, "filters", filters_res) or []
-                            for f_obj in filters_list:
-                                if type(f_obj).__name__ == "DialogFilterChatlist" and getattr(f_obj, "id", None):
-                                    fid = f_obj.id
                         except Exception:
                             pass
                     removed = await _delete_folder_keep_chats(fid) if fid else False
