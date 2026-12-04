@@ -1144,16 +1144,67 @@ async def join_channel_detailed(client: TelegramClient, ch: str, extract_addlist
                         return True, f"Joined {joined_cnt}/{len(channel_peers)} chats from addlist"
                 raise e_addlist
 
+        async def _try_join_linked_discussion(joined_upd=None, fallback_ref=None) -> str:
+            """If the joined entity is a broadcast channel with a linked discussion group, auto-join it."""
+            try:
+                from telethon.tl.functions.channels import GetFullChannelRequest
+                from telethon.tl.types import Channel, InputPeerChannel
+
+                chan_ent = None
+                if joined_upd is not None:
+                    for c in (getattr(joined_upd, "chats", None) or []):
+                        if isinstance(c, Channel) and getattr(c, "broadcast", False):
+                            chan_ent = c
+                            break
+                if chan_ent is None and fallback_ref is not None:
+                    ent = await asyncio.wait_for(client.get_entity(fallback_ref), timeout=10.0)
+                    if isinstance(ent, Channel) and getattr(ent, "broadcast", False):
+                        chan_ent = ent
+                if chan_ent is None:
+                    return ""
+
+                full = await asyncio.wait_for(client(GetFullChannelRequest(chan_ent)), timeout=12.0)
+                linked_id = getattr(getattr(full, "full_chat", None), "linked_chat_id", None)
+                if not linked_id:
+                    return ""
+
+                linked_peer = None
+                for c in (getattr(full, "chats", None) or []):
+                    if getattr(c, "id", None) == linked_id and getattr(c, "access_hash", None) is not None:
+                        linked_peer = InputPeerChannel(c.id, c.access_hash)
+                        break
+                if linked_peer is None:
+                    linked_peer = await asyncio.wait_for(client.get_input_entity(linked_id), timeout=10.0)
+
+                try:
+                    await asyncio.wait_for(client(JoinChannelRequest(linked_peer)), timeout=15.0)
+                    logger.info(f"Auto-joined linked discussion group {linked_id} for channel {ch_clean}")
+                    return " + linked discussion group"
+                except Exception as disc_err:
+                    d_low = str(disc_err).lower()
+                    if "already" in d_low or "user_already_participant" in d_low:
+                        return " + discussion group (already joined)"
+                    if "request" in d_low or "invite_request_sent" in d_low:
+                        return " + discussion group (request sent)"
+                    logger.debug(f"Could not auto-join discussion group {linked_id}: {disc_err}")
+                    return ""
+            except Exception as ex:
+                logger.debug(f"Linked discussion check skipped for {ch_clean}: {ex}")
+                return ""
+
         join_hash_match = re.search(r'(?:(?:t\.me|telegram\.(?:me|dog|org))/(?:joinchat/|\+)|tg://join\?invite=|^[+]|^joinchat/)([a-zA-Z0-9_-]+)', ch_clean, re.IGNORECASE)
-        
+        joined_upd = None
+        fallback_ref = None
+
         if join_hash_match:
             hash_val = join_hash_match.group(1).strip()
             try:
-                await asyncio.wait_for(client(ImportChatInviteRequest(hash_val)), timeout=20.0)
+                joined_upd = await asyncio.wait_for(client(ImportChatInviteRequest(hash_val)), timeout=20.0)
             except Exception as e_invite:
                 err_inv = str(e_invite).lower()
                 if "already" in err_inv or "user_already_participant" in err_inv:
-                    return True, "Already a member"
+                    disc_note = await _try_join_linked_discussion(fallback_ref=ch_clean)
+                    return True, f"Already a member{disc_note}"
                 if "request" in err_inv or "invite_request_sent" in err_inv or "inviterequestsent" in err_inv:
                     return True, "Join request sent"
                 raise e_invite
@@ -1163,19 +1214,22 @@ async def join_channel_detailed(client: TelegramClient, ch: str, extract_addlist
                 username = username_match.group(1).strip()
             else:
                 username = ch_clean.replace('@', '').strip()
-                
+            fallback_ref = username
+
             try:
-                await asyncio.wait_for(client(JoinChannelRequest(username)), timeout=20.0)
+                joined_upd = await asyncio.wait_for(client(JoinChannelRequest(username)), timeout=20.0)
             except Exception as e_join:
                 err_j = str(e_join).lower()
                 if "already" in err_j or "user_already_participant" in err_j:
-                    return True, "Already a member"
+                    disc_note = await _try_join_linked_discussion(fallback_ref=username)
+                    return True, f"Already a member{disc_note}"
                 if "request" in err_j or "invite_request_sent" in err_j or "inviterequestsent" in err_j:
                     return True, "Join request sent"
                 raise e_join
-            
-        logger.info(f"Successfully joined channel/group: {ch_clean}")
-        return True, "Joined successfully"
+
+        disc_note = await _try_join_linked_discussion(joined_upd=joined_upd, fallback_ref=fallback_ref)
+        logger.info(f"Successfully joined channel/group: {ch_clean}{disc_note}")
+        return True, f"Joined successfully{disc_note}"
     except asyncio.TimeoutError:
         logger.warning(f"Timeout joining channel {ch_clean}")
         return False, "Connection timed out"
