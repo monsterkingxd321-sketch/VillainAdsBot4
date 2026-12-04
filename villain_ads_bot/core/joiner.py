@@ -111,7 +111,10 @@ async def join_many(client, links, progress_msg=None, delay: float = DEFAULT_DEL
                         await asyncio.sleep(1)
 
                     try:
-                        ok, retry_reason = await asyncio.wait_for(join_channel_detailed(client, link), timeout=join_timeout)
+                        ok, retry_reason = await asyncio.wait_for(
+                            join_channel_detailed(client, link, extract_addlist=extract_addlist),
+                            timeout=join_timeout,
+                        )
                         if ok:
                             joined += 1
                         else:

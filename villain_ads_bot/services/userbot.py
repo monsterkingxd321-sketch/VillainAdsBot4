@@ -1011,14 +1011,37 @@ async def join_channel_detailed(client: TelegramClient, ch: str, extract_addlist
             )
 
             already_filter_id = None
+            async def _unarchive_peers(peers_list):
+                if not peers_list:
+                    return
+                try:
+                    from telethon.tl.functions.folders import EditPeerFoldersRequest
+                    from telethon.tl.types import InputFolderPeer
+                    fp = [InputFolderPeer(peer=p, folder_id=0) for p in peers_list]
+                    await asyncio.wait_for(client(EditPeerFoldersRequest(folder_peers=fp)), timeout=15.0)
+                except Exception as unarch_err:
+                    logger.debug(f"Unarchive note for addlist {slug}: {unarch_err}")
+
             if isinstance(invite_res, ChatlistInviteAlready):
                 already_filter_id = getattr(invite_res, "filter_id", None)
                 raw_peers = list(getattr(invite_res, "missing_peers", None) or [])
                 if not raw_peers:
                     if extract_addlist and already_filter_id:
                         removed = await _delete_folder_keep_chats(already_filter_id)
+                        # Unarchive any already_peers so they appear in main chat list
+                        already_raw = list(getattr(invite_res, "already_peers", None) or [])
+                        chat_map_a = {c.id: c for c in (getattr(invite_res, "chats", None) or [])}
+                        unarch_ips = []
+                        for ap in already_raw:
+                            if isinstance(ap, PeerChannel) and ap.channel_id in chat_map_a:
+                                ah = getattr(chat_map_a[ap.channel_id], "access_hash", None)
+                                if ah is not None:
+                                    unarch_ips.append(InputPeerChannel(ap.channel_id, ah))
+                            elif isinstance(ap, PeerChat):
+                                unarch_ips.append(InputPeerChat(ap.chat_id))
+                        await _unarchive_peers(unarch_ips)
                         if removed:
-                            return True, "Extracted groups & deleted folder"
+                            return True, "Extracted groups & deleted folder (unarchived)"
                     return True, "Already joined all chats in addlist"
             elif isinstance(invite_res, ChatlistInvite):
                 raw_peers = list(getattr(invite_res, "peers", None) or [])
@@ -1083,9 +1106,10 @@ async def join_channel_detailed(client: TelegramClient, ch: str, extract_addlist
                         except Exception:
                             pass
                     removed = await _delete_folder_keep_chats(fid) if fid else False
-                    logger.info(f"Joined addlist {slug} & deleted folder={removed} (kept {len(input_peers)} chats)")
+                    await _unarchive_peers(input_peers)
+                    logger.info(f"Joined addlist {slug} & deleted folder={removed} (kept & unarchived {len(input_peers)} chats)")
                     return True, (
-                        f"Joined {len(input_peers)} chats & deleted folder (groups kept)"
+                        f"Joined {len(input_peers)} chats & deleted folder (kept in main list)"
                         if removed else f"Joined {len(input_peers)} chats from addlist"
                     )
                 logger.info(f"Successfully joined addlist {slug} ({len(input_peers)} chats)")
@@ -1102,12 +1126,23 @@ async def join_channel_detailed(client: TelegramClient, ch: str, extract_addlist
                             await asyncio.wait_for(client(JoinChannelRequest(ip)), timeout=20.0)
                             joined_cnt += 1
                         except Exception as e_ch:
-                            if _flood_wait_seconds(e_ch):
-                                raise
-                            if "already" in str(e_ch).lower() or "user_already_participant" in str(e_ch).lower():
+                            fw = _flood_wait_seconds(e_ch)
+                            if fw:
+                                if fw <= 30:
+                                    await asyncio.sleep(fw + 1)
+                                    try:
+                                        await asyncio.wait_for(client(JoinChannelRequest(ip)), timeout=20.0)
+                                        joined_cnt += 1
+                                    except Exception:
+                                        pass
+                                continue
+                            err_ch = str(e_ch).lower()
+                            if "already" in err_ch or "user_already_participant" in err_ch or "request" in err_ch:
                                 joined_cnt += 1
                         await asyncio.sleep(1.0)
                     if joined_cnt > 0:
+                        if extract_addlist:
+                            await _unarchive_peers(channel_peers)
                         return True, f"Joined {joined_cnt}/{len(channel_peers)} chats from addlist"
                 raise e_addlist
 

@@ -1247,18 +1247,29 @@ def register_handlers(client):
             await client.send_message(chat_id, "<blockquote><b>» ❌ No Userbot Sessions Found.</b></blockquote>", parse_mode="html")
             return
 
-        stopped_sessions = [s for s in sessions if not userbot_manager.is_bot_running(s["phone"])]
+        def _sess_ident(s):
+            return s.get("phone") or s.get("session_id")
+
+        def _is_sess_running(s):
+            for k in (s.get("phone"), s.get("session_id")):
+                if k and userbot_manager.is_bot_running(k):
+                    return True
+            return False
+
+        stopped_sessions = [s for s in sessions if not _is_sess_running(s)]
         if stopped_sessions:
-            start_sem = asyncio.Semaphore(6)
+            start_sem = asyncio.Semaphore(4)
             async def _auto_start_one(s):
                 async with start_sem:
+                    ident = _sess_ident(s)
                     try:
-                        await userbot_manager.start_userbot(s["phone"], user_id)
+                        await userbot_manager.start_userbot(ident, user_id)
                     except Exception as start_err:
-                        logger.warning(f"Could not auto-start {s['phone']}: {start_err}")
+                        logger.warning(f"Could not auto-start {ident}: {start_err}")
             await asyncio.gather(*[_auto_start_one(s) for s in stopped_sessions], return_exceptions=True)
 
-        running_phones = [s["phone"] for s in sessions if userbot_manager.is_bot_running(s["phone"])]
+        running_phones = [_sess_ident(s) for s in sessions if _is_sess_running(s) and _sess_ident(s)]
+        not_started_phones = [_sess_ident(s) for s in sessions if not _is_sess_running(s) and _sess_ident(s)]
         if not running_phones:
             await client.send_message(chat_id, "<blockquote><b>» ❌ None Of The Userbots Are Running.</b></blockquote>", parse_mode="html")
             return
@@ -1302,16 +1313,21 @@ def register_handlers(client):
             except Exception:
                 pass
 
-        join_sem = asyncio.Semaphore(4)
+        join_sem = asyncio.Semaphore(2)
 
         async def _join_one_bot(idx: int, phone_num: str):
-            # Stagger starts slightly so all bots don't hit the exact same invite link at the exact same millisecond
-            if idx > 0:
-                await asyncio.sleep(min(idx * 0.7, 4.0))
             async with join_sem:
+                if idx > 0:
+                    await asyncio.sleep(1.5)
                 bot_obj = userbot_manager.find_running_bot(phone_num)
                 if not bot_obj or not bot_obj.client:
-                    return None
+                    return {
+                        "joined": 0,
+                        "failed": len(links),
+                        "flood_waits": 0,
+                        "wait_total": 0,
+                        "failure_reasons": [f"{phone_num}: Userbot client not running"],
+                    }
                 try:
                     if hasattr(bot_obj.client, "is_connected") and not bot_obj.client.is_connected():
                         await asyncio.wait_for(bot_obj.client.connect(), timeout=15.0)
@@ -1346,10 +1362,12 @@ def register_handlers(client):
         )
 
         total_joins_success = 0
-        total_joins_failed = 0
+        total_joins_failed = len(not_started_phones) * len(links)
         total_flood_waits = 0
         total_wait_time = 0
         all_failure_reasons = {}
+        if not_started_phones:
+            all_failure_reasons[f"Could not start ({len(not_started_phones)} bot(s))"] = len(not_started_phones)
 
         for res in bot_results:
             if not res or isinstance(res, Exception):
