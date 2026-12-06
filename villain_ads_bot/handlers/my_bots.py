@@ -5251,24 +5251,74 @@ def register_handlers(client):
                     return
                     
             sessions = get_effective_sessions(user_id)
-            running_phones = [s["phone"] for s in sessions if userbot_manager.is_bot_running(s["phone"])]
+            running_phones = [
+                (s.get("phone") or s.get("session_id"))
+                for s in sessions
+                if userbot_manager.is_bot_running(s.get("phone") or s.get("session_id"))
+            ]
             
             vc_bots = []
             for p in running_phones:
                 bot_obj = userbot_manager.find_running_bot(p)
+                if not bot_obj:
+                    continue
+                vc_cids = set(getattr(bot_obj, "joined_vcs", set()) or set())
                 if getattr(bot_obj, "current_vc_chat_id", None):
-                    vc_bots.append((p, bot_obj))
+                    vc_cids.add(bot_obj.current_vc_chat_id)
+                if vc_cids:
+                    vc_bots.append((p, bot_obj, list(vc_cids)))
                     
             if not vc_bots:
                 await event.reply("<blockquote><b>» ❌ No Running Userbots Are In A Voice Chat.</b></blockquote>", parse_mode="html")
                 return
+
+            # Download YouTube/query media ONCE and share local_file across all userbots simultaneously
+            dl_thumb = None
+            if not local_file_path:
+                dl_prog = await event.reply(f"<blockquote><b>» ⚡ Fetching Audio For {len(vc_bots)} Userbots...</b></blockquote>", parse_mode="html")
+                try:
+                    from villain_ads_bot.services.userbot import download_media
+                    local_file_path, audio_title, audio_duration, dl_thumb = await download_media(query, download_type="audio")
+                except Exception as dl_err:
+                    try:
+                        await dl_prog.delete()
+                    except Exception:
+                        pass
+                    await event.reply(f"<blockquote><b>» ❌ Download Failed:</b> {dl_err}</blockquote>", parse_mode="html")
+                    return
+                try:
+                    await dl_prog.delete()
+                except Exception:
+                    pass
+                if not local_file_path or not os.path.exists(local_file_path):
+                    await event.reply("<blockquote><b>» ❌ Failed To Download Media.</b></blockquote>", parse_mode="html")
+                    return
                 
-            progress_msg = await event.reply(f"<blockquote><b>» ⏳ Starting Play On {len(vc_bots)} Userbots Concurrently...</b></blockquote>", parse_mode="html")
+            progress_msg = await event.reply(f"<blockquote><b>» ⚡ Playing Simultaneously On {len(vc_bots)} Userbots...</b></blockquote>", parse_mode="html")
             
-            async def _play_one_all_concurrent(p, bot_obj):
-                return await bot_obj.play_song(query, play_type="audio", local_file=local_file_path, title=audio_title, duration=audio_duration)
+            async def _play_one_all_concurrent(p, bot_obj, vc_cids):
+                sub = await asyncio.gather(
+                    *[
+                        bot_obj.play_song(
+                            query or audio_title,
+                            play_type="audio",
+                            chat_id=cid,
+                            local_file=local_file_path,
+                            title=audio_title,
+                            duration=audio_duration,
+                        )
+                        for cid in vc_cids
+                    ],
+                    return_exceptions=True,
+                )
+                for r in sub:
+                    if isinstance(r, tuple) and r[0]:
+                        if dl_thumb and isinstance(r[2], dict) and not r[2].get("thumb"):
+                            r[2]["thumb"] = dl_thumb
+                        return r
+                return next((r for r in sub if isinstance(r, tuple)), (False, "Playback failed", None))
                 
-            results = await asyncio.gather(*[_play_one_all_concurrent(p, bot) for p, bot in vc_bots], return_exceptions=True)
+            results = await asyncio.gather(*[_play_one_all_concurrent(p, bot, cids) for p, bot, cids in vc_bots], return_exceptions=True)
             try:
                 await progress_msg.delete()
             except Exception:

@@ -2044,7 +2044,7 @@ class UserBot:
 
         active_vcs = []
         try:
-            dialogs = await asyncio.wait_for(self.client.get_dialogs(limit=200), timeout=10.0)
+            dialogs = await asyncio.wait_for(self.client.get_dialogs(limit=150), timeout=8.0)
             group_dialogs = [
                 d for d in dialogs
                 if d.is_group and not getattr(d.entity, "broadcast", False)
@@ -2062,24 +2062,22 @@ class UserBot:
                     active_vcs.append((d.id, d.title or f"Chat {d.id}", ent))
                     checked_ids.add(d.id)
 
-            # Fast parallel probe on top 40 recently active group dialogs if not already detected
-            candidates = [d for d in group_dialogs if d.id not in checked_ids][:40]
-            if candidates:
-                from telethon.tl.functions.channels import GetFullChannelRequest
-                from telethon.tl.functions.messages import GetFullChatRequest
-                from telethon.tl.types import Channel, GroupCallDiscarded
+            # Only probe top 10 recent groups if fast call_active check found nothing
+            if not active_vcs:
+                candidates = [d for d in group_dialogs if d.id not in checked_ids][:10]
+                if candidates:
+                    from telethon.tl.functions.channels import GetFullChannelRequest
+                    from telethon.tl.functions.messages import GetFullChatRequest
+                    from telethon.tl.types import Channel, GroupCallDiscarded
 
-                probe_sem = asyncio.Semaphore(15)
-
-                async def _probe(d):
-                    async with probe_sem:
+                    async def _probe(d):
                         try:
                             ent = d.entity
                             target_ent = await self.client.get_input_entity(ent)
                             if isinstance(ent, Channel) or hasattr(ent, "access_hash"):
-                                full = await asyncio.wait_for(self.client(GetFullChannelRequest(target_ent)), timeout=2.5)
+                                full = await asyncio.wait_for(self.client(GetFullChannelRequest(target_ent)), timeout=1.5)
                             else:
-                                full = await asyncio.wait_for(self.client(GetFullChatRequest(getattr(ent, "id", d.id))), timeout=2.5)
+                                full = await asyncio.wait_for(self.client(GetFullChatRequest(getattr(ent, "id", d.id))), timeout=1.5)
                             g_call = full.full_chat.call
                             if g_call and not isinstance(g_call, GroupCallDiscarded):
                                 return (d.id, d.title or f"Chat {d.id}", ent)
@@ -2087,10 +2085,10 @@ class UserBot:
                             pass
                         return None
 
-                results = await asyncio.gather(*[_probe(d) for d in candidates], return_exceptions=True)
-                for r in results:
-                    if r and isinstance(r, tuple):
-                        active_vcs.append(r)
+                    results = await asyncio.gather(*[_probe(d) for d in candidates], return_exceptions=True)
+                    for r in results:
+                        if r and isinstance(r, tuple):
+                            active_vcs.append(r)
 
         except Exception as e:
             logger.warning(f"Error in find_active_group_vcs for {self.session_id}: {e}")
@@ -2668,11 +2666,12 @@ class UserBot:
                 return False, "Failed to download or parse media from YouTube. The link might be broken or region-restricted.", None
             
         import telethon.utils as tu
-        try:
-            entity = await self.client.get_entity(actual_chat)
-            actual_chat = tu.get_peer_id(entity)
-        except Exception as e_res:
-            logger.debug(f"Entity resolution for {actual_chat} note: {e_res}")
+        if not (isinstance(actual_chat, int) and actual_chat < 0 and actual_chat in getattr(self, "joined_vcs", set())):
+            try:
+                entity = await asyncio.wait_for(self.client.get_entity(actual_chat), timeout=2.0)
+                actual_chat = tu.get_peer_id(entity)
+            except Exception as e_res:
+                logger.debug(f"Entity resolution for {actual_chat} note: {e_res}")
 
         try:
             pytg = await self.get_pytgcalls()
