@@ -2866,20 +2866,31 @@ def register_handlers(client):
         progress_msg = await event.reply(f"⚡ <b>Starting {len(stopped_sessions)} userbot(s)...</b>")
         
         started = 0
+        failed_list = []
         limit_reached = False
         from villain_ads_bot import config
         max_running = getattr(config, "MAX_RUNNING_USERBOTS", 99999)
-        sem = asyncio.Semaphore(10)
+        sem = asyncio.Semaphore(4)
 
         async def _start_one(s):
             nonlocal started, limit_reached
-            phone = s["phone"]
+            phone = s.get("phone") or s.get("session_id")
+            if not phone:
+                return
             async with sem:
                 if not userbot_manager.can_start_more_bots():
                     limit_reached = True
                     return
-                if await userbot_manager.start_userbot(phone):
-                    started += 1
+                try:
+                    ok = await userbot_manager.start_userbot(phone, user_id)
+                    if ok:
+                        started += 1
+                    else:
+                        fresh = database.get_session(phone)
+                        reason = (fresh or {}).get("last_error") or "Session error / unauthorized"
+                        failed_list.append(f"• <code>{phone}</code>: {reason}")
+                except Exception as st_err:
+                    failed_list.append(f"• <code>{phone}</code>: {type(st_err).__name__}")
 
         await asyncio.gather(*[_start_one(s) for s in stopped_sessions], return_exceptions=True)
                 
@@ -2890,6 +2901,10 @@ def register_handlers(client):
         
         if limit_reached:
             flash = f"🟢 <b>Started {started} userbots!</b>\n⚠️ *Some userbots could not start because the server limit of {max_running} active bots was reached.*"
+        elif failed_list:
+            fail_preview = "\n".join(failed_list[:5])
+            more_note = f"\n<i>...and {len(failed_list) - 5} more</i>" if len(failed_list) > 5 else ""
+            flash = f"🟢 <b>Started {started} userbots!</b>\n\n⚠️ <b>Failed ({len(failed_list)}):</b>\n{fail_preview}{more_note}"
         else:
             flash = f"🟢 <b>Started {started} userbots!</b>"
             
