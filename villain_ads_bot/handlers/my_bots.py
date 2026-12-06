@@ -924,14 +924,40 @@ def register_handlers(client):
         except Exception:
             await event.respond(text, buttons=buttons, parse_mode="html")
 
+    async def _resolve_vc_title(bot_obj, cid: int) -> str:
+        titles_map = getattr(bot_obj, "joined_vc_titles", None) or {}
+        if cid in titles_map and titles_map[cid]:
+            return titles_map[cid]
+        for g in (getattr(bot_obj, "_groups_cache", None) or []):
+            if getattr(g, "id", None) == cid or getattr(g, "chat_id", None) == cid:
+                t = getattr(g, "title", None) or getattr(g, "name", None)
+                if t:
+                    return t
+        if getattr(bot_obj, "client", None):
+            try:
+                ent = await asyncio.wait_for(bot_obj.client.get_entity(cid), timeout=1.5)
+                t = getattr(ent, "title", None) or getattr(ent, "first_name", None)
+                if t:
+                    if not hasattr(bot_obj, "joined_vc_titles") or bot_obj.joined_vc_titles is None:
+                        bot_obj.joined_vc_titles = {}
+                    bot_obj.joined_vc_titles[cid] = t
+                    return t
+            except Exception:
+                pass
+        return f"Chat {cid}"
+
     @client.on(events.CallbackQuery(pattern=r"^vc_menu_(.+)$"))
     async def vc_menu_callback(event):
+        try:
+            await event.answer()
+        except Exception:
+            pass
         phone = event.pattern_match.group(1).strip()
         user_id = event.sender_id
         user = database.get_user(user_id)
         lang = user.get("language", "en") if user else "en"
         
-        bot_obj = userbot_manager._running_bots.get(phone)
+        bot_obj = userbot_manager.find_running_bot(phone)
         if not bot_obj:
             try:
                 await event.answer("⚠️ Userbot is not running.", alert=True)
@@ -939,8 +965,11 @@ def register_handlers(client):
                 pass
             return
             
+        joined_vcs = set(getattr(bot_obj, "joined_vcs", set()) or set())
         vc_chat_id = getattr(bot_obj, "current_vc_chat_id", None)
-        vc_status = "🟢 Connected" if vc_chat_id else "🔴 Disconnected"
+        if vc_chat_id:
+            joined_vcs.add(vc_chat_id)
+        vc_status = f"🟢 Connected ({len(joined_vcs)} VC)" if joined_vcs else "🔴 Disconnected"
         
         sec_vc_join = (
             "• Join Vc — connect the userbot to the active voice chat\n"
@@ -972,6 +1001,9 @@ def register_handlers(client):
                 utils.styled_button("🎙️ Join Voice Chat", f"vc_join_opts_{phone}", style="success"),
                 utils.styled_button("🔴 Leave Voice Chat", f"vc_leave_opts_{phone}", style="danger")
             ],
+            [
+                utils.styled_button("📊 VC Status", f"vc_status_{phone}", style="primary")
+            ],
             # ── SECTION 2 : GROUP JOINING & LEAVING ──
             [
                 utils.styled_button("🔗 Join Groups", f"grp_join_opts_{phone}", style="primary"),
@@ -991,6 +1023,50 @@ def register_handlers(client):
             await event.edit(text, buttons=buttons)
         except Exception:
             await event.respond(text, buttons=buttons)
+
+    @client.on(events.CallbackQuery(pattern=r"^vc_status_(.+)$"))
+    async def vc_status_callback(event):
+        try:
+            await event.answer()
+        except Exception:
+            pass
+        phone = event.pattern_match.group(1).strip()
+        bot_obj = userbot_manager.find_running_bot(phone)
+        if not bot_obj or not getattr(bot_obj, "is_running", False):
+            await event.edit(
+                f"<blockquote><b>» 📊 VC Status ({phone})</b>\n\n🔴 <b>Status :</b> Userbot is not running.</blockquote>",
+                buttons=[[utils.styled_button("🔙 Back To VC Menu", f"vc_menu_{phone}", style="primary")]],
+                parse_mode="html",
+            )
+            return
+
+        cids = list(getattr(bot_obj, "joined_vcs", set()) or set())
+        cur_cid = getattr(bot_obj, "current_vc_chat_id", None)
+        if cur_cid and cur_cid not in cids:
+            cids.append(cur_cid)
+
+        if not cids:
+            body = "🔴 <b>Not connected to any Voice Chat.</b>"
+        else:
+            titles = await asyncio.gather(*[_resolve_vc_title(bot_obj, cid) for cid in cids], return_exceptions=True)
+            lines = []
+            for cid, ttl in zip(cids, titles):
+                t_str = ttl if isinstance(ttl, str) else f"Chat {cid}"
+                lines.append(f"• <b>{t_str}</b>\n  🆔 <code>{cid}</code>")
+            body = f"🟢 <b>Active VCs ({len(cids)}) :</b>\n\n" + "\n".join(lines)
+
+        text = f"<blockquote><b>» 📊 VC Status — {phone}</b>\n\n{body}</blockquote>"
+        buttons = [
+            [
+                utils.styled_button("🔄 Refresh", f"vc_status_{phone}", style="primary"),
+                utils.styled_button("🛑 Leave All VCs", f"vc_leave_all_{phone}", style="danger"),
+            ],
+            [utils.styled_button("🔙 Back To VC Menu", f"vc_menu_{phone}", style="primary")],
+        ]
+        try:
+            await event.edit(text, buttons=buttons, parse_mode="html")
+        except Exception:
+            await event.respond(text, buttons=buttons, parse_mode="html")
 
     @client.on(events.CallbackQuery(pattern=r"^vc_join_opts_(.+)$"))
     async def vc_join_opts_callback(event):
@@ -1131,6 +1207,9 @@ def register_handlers(client):
                 utils.styled_button("🎙️ Join Voice Chat (All)", "all_slots_vc_join_opts", style="success"),
                 utils.styled_button("🔴 Leave Voice Chat (All)", "all_slots_vc_leave_opts", style="danger")
             ],
+            [
+                utils.styled_button("📊 VC Status (All)", "all_slots_vc_status", style="primary")
+            ],
             # ── SECTION 2 : GROUP JOINING & LEAVING ──
             [
                 utils.styled_button("🔗 Join Groups (All)", "all_slots_grp_join_opts", style="primary"),
@@ -1150,6 +1229,71 @@ def register_handlers(client):
             await event.edit(text, buttons=buttons)
         except Exception:
             await event.respond(text, buttons=buttons)
+
+    @client.on(events.CallbackQuery(pattern="^all_slots_vc_status$"))
+    async def all_slots_vc_status_callback(event):
+        try:
+            await event.answer()
+        except Exception:
+            pass
+        sessions = get_effective_sessions(event.sender_id)
+        if not sessions:
+            await event.answer("⚠️ No slots found.", alert=True)
+            return
+
+        async def _collect_one(s):
+            p = s.get("phone") or s.get("session_id")
+            name = s.get("name") or p
+            bot_obj = userbot_manager.find_running_bot(p)
+            if not bot_obj or not getattr(bot_obj, "is_running", False):
+                return name, p, False, []
+            cids = list(getattr(bot_obj, "joined_vcs", set()) or set())
+            cur_cid = getattr(bot_obj, "current_vc_chat_id", None)
+            if cur_cid and cur_cid not in cids:
+                cids.append(cur_cid)
+            if not cids:
+                return name, p, True, []
+            titles = await asyncio.gather(*[_resolve_vc_title(bot_obj, cid) for cid in cids], return_exceptions=True)
+            pairs = [(cid, ttl if isinstance(ttl, str) else f"Chat {cid}") for cid, ttl in zip(cids, titles)]
+            return name, p, True, pairs
+
+        rows = await asyncio.gather(*[_collect_one(s) for s in sessions], return_exceptions=True)
+        total_active_vcs = 0
+        connected_bots = 0
+        blocks = []
+        for r in rows:
+            if not isinstance(r, tuple):
+                continue
+            name, p, is_up, pairs = r
+            if not is_up:
+                blocks.append(f"🔴 <b>{name}</b> (<code>{p}</code>) — <i>Stopped</i>")
+            elif not pairs:
+                blocks.append(f"🟡 <b>{name}</b> (<code>{p}</code>) — <i>Not in any VC</i>")
+            else:
+                connected_bots += 1
+                total_active_vcs += len(pairs)
+                vc_lines = "\n".join(f"   • <b>{ttl}</b> (<code>{cid}</code>)" for cid, ttl in pairs)
+                blocks.append(f"🟢 <b>{name}</b> (<code>{p}</code>) — <b>{len(pairs)} VC</b>\n{vc_lines}")
+
+        summary_text = (
+            f"<blockquote><b>» 📊 VC Status — All Userbots</b>\n\n"
+            f"• <b>Connected Bots :</b> <b>{connected_bots} / {len(sessions)}</b>\n"
+            f"• <b>Total Active VCs :</b> <b>{total_active_vcs}</b>\n\n"
+            + "\n\n".join(blocks[:15])
+            + (f"\n\n<i>...and {len(blocks) - 15} more accounts</i>" if len(blocks) > 15 else "")
+            + "</blockquote>"
+        )
+        buttons = [
+            [
+                utils.styled_button("🔄 Refresh", "all_slots_vc_status", style="primary"),
+                utils.styled_button("🛑 Leave All VCs (All)", "all_slots_vc_leave_all", style="danger"),
+            ],
+            [utils.styled_button("🔙 Back To VC Menu", "all_slots_vc_menu", style="primary")],
+        ]
+        try:
+            await event.edit(summary_text, buttons=buttons, parse_mode="html")
+        except Exception:
+            await event.respond(summary_text, buttons=buttons, parse_mode="html")
 
     @client.on(events.CallbackQuery(pattern="^all_slots_vc_join_opts$"))
     async def all_slots_vc_join_opts_callback(event):
@@ -1709,18 +1853,22 @@ def register_handlers(client):
 
     @client.on(events.CallbackQuery(pattern=r"^vc_join_all_(.+)$"))
     async def vc_join_all_callback(event):
+        try:
+            await event.answer("⚡ Joining all active VCs...")
+        except Exception:
+            pass
         phone = event.pattern_match.group(1).strip()
         user_id = event.sender_id
-        bot_obj = userbot_manager._running_bots.get(phone)
+        bot_obj = userbot_manager.find_running_bot(phone)
         if not bot_obj:
             await userbot_manager.start_userbot(phone, user_id)
-            bot_obj = userbot_manager._running_bots.get(phone)
+            bot_obj = userbot_manager.find_running_bot(phone)
             
         if not bot_obj:
             await event.answer("⚠️ Userbot is not running.", alert=True)
             return
             
-        progress_msg = await event.reply("⏳ <b>Scanning And Joining All Active Voice Chats...</b>", parse_mode="html")
+        progress_msg = await event.reply("⚡ <b>Joining All Active Voice Chats...</b>", parse_mode="html")
         joined, total = await bot_obj.join_all_active_group_vcs()
         try:
             await progress_msg.delete()
@@ -1735,25 +1883,39 @@ def register_handlers(client):
 
     @client.on(events.CallbackQuery(pattern="^all_slots_vc_join_all$"))
     async def all_slots_vc_join_all_callback(event):
+        try:
+            await event.answer("⚡ Scanning & joining active VCs...")
+        except Exception:
+            pass
         user_id = _admin_impersonation.get(event.sender_id, event.sender_id)
         sessions = get_effective_sessions(event.sender_id)
         if not sessions:
             await event.answer("⚠️ No slots found.", alert=True)
             return
             
-        progress_msg = await event.reply("⏳ <b>Scanning And Joining All Active Vcs Across Userbots...</b>", parse_mode="html")
+        progress_msg = await event.reply("⚡ <b>Joining All Active VCs Across All Userbots...</b>", parse_mode="html")
+
+        async def _ensure_and_join_all(s):
+            p = s.get("phone") or s.get("session_id")
+            if not p:
+                return 0, 0
+            if not userbot_manager.is_bot_running(p):
+                try:
+                    await userbot_manager.start_userbot(p, user_id)
+                except Exception:
+                    return 0, 0
+            bot_obj = userbot_manager.find_running_bot(p)
+            if not bot_obj:
+                return 0, 0
+            return await bot_obj.join_all_active_group_vcs()
+
+        res_list = await asyncio.gather(*[_ensure_and_join_all(s) for s in sessions], return_exceptions=True)
         total_joined = 0
         total_found = 0
-        
-        for s in sessions:
-            p = s["phone"]
-            if not userbot_manager.is_bot_running(p):
-                await userbot_manager.start_userbot(p, user_id)
-            bot_obj = userbot_manager._running_bots.get(p)
-            if bot_obj:
-                j, f = await bot_obj.join_all_active_group_vcs()
-                total_joined += j
-                total_found += f
+        for r in res_list:
+            if isinstance(r, tuple) and len(r) == 2:
+                total_joined += r[0]
+                total_found += r[1]
                 
         try:
             await progress_msg.delete()
@@ -4677,8 +4839,13 @@ def register_handlers(client):
 
         # --- Handle All Slots Dashboard Text Actions ---
         if action == "WAITING_FOR_ALL_VC_LINK":
-            link = event.text.strip()
-            if not link:
+            raw_vc_input = (event.text or "").strip()
+            if not raw_vc_input:
+                await event.reply("<blockquote><b>❌ Chat Id / Username / Link Cannot Be Empty.</b></blockquote>", parse_mode="html")
+                return
+
+            vc_links = [x.strip() for x in re.split(r'[,;\s]+', raw_vc_input) if x.strip()]
+            if not vc_links:
                 await event.reply("<blockquote><b>❌ Chat Id / Username / Link Cannot Be Empty.</b></blockquote>", parse_mode="html")
                 return
                 
@@ -4687,49 +4854,40 @@ def register_handlers(client):
                 await event.reply("<blockquote><b>❌ No Userbot Sessions Found.</b></blockquote>", parse_mode="html")
                 return
 
-            # Auto-start stopped bots if needed
-            for s in sessions:
-                if not userbot_manager.is_bot_running(s["phone"]):
-                    try:
-                        await userbot_manager.start_userbot(s["phone"], user_id)
-                    except Exception as start_err:
-                        logger.warning(f"Could not auto-start {s['phone']}: {start_err}")
+            # Auto-start stopped bots concurrently
+            stopped = [s for s in sessions if not userbot_manager.is_bot_running(s.get("phone") or s.get("session_id"))]
+            if stopped:
+                await asyncio.gather(
+                    *[userbot_manager.start_userbot(s.get("phone") or s.get("session_id"), user_id) for s in stopped],
+                    return_exceptions=True,
+                )
 
-            running_phones = [s["phone"] for s in sessions if userbot_manager.is_bot_running(s["phone"])]
+            running_phones = [
+                (s.get("phone") or s.get("session_id"))
+                for s in sessions
+                if userbot_manager.is_bot_running(s.get("phone") or s.get("session_id"))
+            ]
             if not running_phones:
                 await event.reply("<blockquote><b>❌ None Of The Userbots Could Be Started.</b></blockquote>", parse_mode="html")
                 return
                 
-            progress_msg = await event.reply(f"<blockquote><b>» ⏳ Joining Voice Chat On {len(running_phones)} Userbots...</b></blockquote>", parse_mode="html")
-            
-            resolved_chat_id = None
-            for p in running_phones:
-                b_obj = userbot_manager.find_running_bot(p)
-                if b_obj and b_obj.client:
-                    try:
-                        from villain_ads_bot.services.userbot import get_peer_from_link
-                        ent = await get_peer_from_link(b_obj.client, link)
-                        if ent:
-                            import telethon.utils as tu
-                            resolved_chat_id = tu.get_peer_id(ent)
-                            break
-                    except Exception:
-                        pass
+            progress_msg = await event.reply(f"<blockquote><b>» ⚡ Joining {len(vc_links)} Voice Chat(s) On {len(running_phones)} Userbots...</b></blockquote>", parse_mode="html")
 
-            async def _join_vc_concurrent(idx, phone_num):
-                nonlocal resolved_chat_id
-                if idx > 0:
-                    await asyncio.sleep(idx * 0.4)
+            async def _join_vc_for_bot(phone_num):
                 bot_obj = userbot_manager.find_running_bot(phone_num)
                 if not bot_obj:
                     return phone_num, False, "Userbot is not running."
-                target = resolved_chat_id if resolved_chat_id else link
-                success, msg = await bot_obj.join_voice_chat(target)
-                if success and not resolved_chat_id and bot_obj.current_vc_chat_id:
-                    resolved_chat_id = bot_obj.current_vc_chat_id
-                return phone_num, success, msg
-                
-            results = await asyncio.gather(*[_join_vc_concurrent(i, p) for i, p in enumerate(running_phones)], return_exceptions=True)
+                if len(vc_links) == 1:
+                    success, msg = await bot_obj.join_voice_chat(vc_links[0])
+                    return phone_num, success, msg
+                sub_res = await asyncio.gather(*[bot_obj.join_voice_chat(lnk) for lnk in vc_links], return_exceptions=True)
+                ok_cnt = sum(1 for r in sub_res if isinstance(r, tuple) and r[0])
+                if ok_cnt > 0:
+                    return phone_num, True, f"Joined {ok_cnt}/{len(vc_links)} VCs"
+                first_err = next((r[1] for r in sub_res if isinstance(r, tuple) and not r[0]), "Failed")
+                return phone_num, False, first_err
+
+            results = await asyncio.gather(*[_join_vc_for_bot(p) for p in running_phones], return_exceptions=True)
             try:
                 await progress_msg.delete()
             except Exception:
@@ -5299,10 +5457,15 @@ def register_handlers(client):
             userbot_manager.reload_bot_settings(sess.get("session_id", phone))
             flash = "<blockquote><b>» 👋 Multiple Welcome Messages Updated Successfully!</b>\n\n<i>✅ Multiple (Rotational) mode + Auto Welcome enabled.</i></blockquote>"
             
-        # 2.5 Join VC Link
+        # 2.5 Join VC Link (Single or Multiple)
         elif action == "WAITING_FOR_VC_LINK":
-            link = event.text.strip()
-            if not link:
+            raw_vc_input = (event.text or "").strip()
+            if not raw_vc_input:
+                await event.reply("<blockquote><b>» ❌ Chat Id/Username/Link Cannot Be Empty.</b></blockquote>", parse_mode="html")
+                return
+
+            vc_links = [x.strip() for x in re.split(r'[,;\s]+', raw_vc_input) if x.strip()]
+            if not vc_links:
                 await event.reply("<blockquote><b>» ❌ Chat Id/Username/Link Cannot Be Empty.</b></blockquote>", parse_mode="html")
                 return
                 
@@ -5315,9 +5478,15 @@ def register_handlers(client):
                 await event.reply("<blockquote><b>» ❌ Userbot Could Not Be Started. Please Check Your Session.</b></blockquote>", parse_mode="html")
                 return
                 
-            progress_msg = await event.reply("⏳ <b>Joining Voice Chat, Please Wait...</b>", parse_mode="html")
+            progress_msg = await event.reply(f"⚡ <b>Joining {len(vc_links)} Voice Chat(s)...</b>", parse_mode="html")
             bot_obj = userbot_manager.find_running_bot(phone)
-            success, msg = await bot_obj.join_voice_chat(link)
+            if len(vc_links) == 1:
+                success, msg = await bot_obj.join_voice_chat(vc_links[0])
+            else:
+                sub_res = await asyncio.gather(*[bot_obj.join_voice_chat(lnk) for lnk in vc_links], return_exceptions=True)
+                ok_cnt = sum(1 for r in sub_res if isinstance(r, tuple) and r[0])
+                success = ok_cnt > 0
+                msg = f"Joined <b>{ok_cnt} / {len(vc_links)}</b> Voice Chats!" if success else "Failed to join any of the provided Voice Chats."
             try:
                 await progress_msg.delete()
             except Exception:

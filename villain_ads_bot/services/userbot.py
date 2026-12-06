@@ -1837,7 +1837,7 @@ class UserBot:
                 logger.error(f"Error in watchdog loop for {self.session_id}: {e}")
                 await asyncio.sleep(5.0)
 
-    async def join_voice_chat(self, link_or_id: Union[str, int]) -> tuple:
+    async def join_voice_chat(self, link_or_id: Union[str, int], pre_resolved_entity=None) -> tuple:
         """
         Attempts to join the active voice call of a group/channel.
         Supports group link (public or private invite), username, or direct Chat ID.
@@ -1855,16 +1855,23 @@ class UserBot:
             import random
 
             link_str = str(link_or_id).strip()
-            entity = None
+            entity = pre_resolved_entity
             
-            # 1. Direct integer chat ID resolution
-            if link_str.lstrip("-").isdigit():
+            # 1. Direct integer chat ID resolution (fast cache lookup)
+            if not entity and link_str.lstrip("-").isdigit():
                 try:
                     entity = await self.client.get_entity(int(link_str))
                 except Exception:
                     pass
                     
-            # 2. Resolve via get_peer_from_link
+            # 2. Fast resolve via get_peer_from_link FIRST (if already joined, avoids slow JoinChannelRequest!)
+            if not entity:
+                try:
+                    entity = await get_peer_from_link(self.client, link_str)
+                except Exception:
+                    entity = None
+
+            # 3. Only if not joined/resolved yet -> join the group first, then resolve
             if not entity:
                 try:
                     await join_channel_single(self.client, link_str)
@@ -1872,9 +1879,9 @@ class UserBot:
                     logger.debug(f"Pre-join in join_voice_chat: {join_ch_err}")
                 entity = await get_peer_from_link(self.client, link_str)
                 
-            # 3. Direct dialog search fallback
+            # 4. Direct dialog search fallback
             if not entity:
-                async for dialog in self.client.iter_dialogs(limit=200):
+                async for dialog in self.client.iter_dialogs(limit=150):
                     if str(dialog.id) == link_str or (dialog.name and dialog.name.lower() in link_str.lower()):
                         entity = dialog.entity
                         break
@@ -2000,16 +2007,23 @@ class UserBot:
             self.current_vc_chat_id = full_chat_id
             self.current_vc_link = link_str
             self.joined_vcs.add(full_chat_id)
+            if not hasattr(self, "joined_vc_titles") or self.joined_vc_titles is None:
+                self.joined_vc_titles = {}
+            self.joined_vc_titles[full_chat_id] = chat_title
 
-            # Save VC status in MongoDB
-            sess_data = database.get_session(self.session_id)
-            if sess_data:
-                sess_data["vc_chat_id"] = full_chat_id
-                sess_data["vc_link"] = link_str
-                database.save_session(sess_data)
-                
+            # Offload DB persistence and participant state sync so join returns immediately (<1s)
+            def _save_vc_db():
+                try:
+                    sess_data = database.get_session(self.session_id)
+                    if sess_data:
+                        sess_data["vc_chat_id"] = full_chat_id
+                        sess_data["vc_link"] = link_str
+                        database.save_session(sess_data)
+                except Exception:
+                    pass
             try:
-                await self.sync_call_participant_state(full_chat_id, muted=True, video_stopped=True)
+                asyncio.get_running_loop().run_in_executor(None, _save_vc_db)
+                asyncio.create_task(self.sync_call_participant_state(full_chat_id, muted=True, video_stopped=True))
             except Exception:
                 pass
 
@@ -2030,9 +2044,9 @@ class UserBot:
 
         active_vcs = []
         try:
-            dialogs = await asyncio.wait_for(self.client.get_dialogs(limit=300), timeout=25.0)
+            dialogs = await asyncio.wait_for(self.client.get_dialogs(limit=200), timeout=10.0)
             group_dialogs = [
-                d for d in dialogs 
+                d for d in dialogs
                 if d.is_group and not getattr(d.entity, "broadcast", False)
             ]
 
@@ -2041,15 +2055,15 @@ class UserBot:
             for d in group_dialogs:
                 ent = d.entity
                 has_active = bool(
-                    getattr(ent, "call_active", False) or 
+                    getattr(ent, "call_active", False) or
                     getattr(ent, "call_not_empty", False)
                 )
                 if has_active:
                     active_vcs.append((d.id, d.title or f"Chat {d.id}", ent))
                     checked_ids.add(d.id)
 
-            # Fallback probe on top 15 recently active group dialogs if not already detected
-            candidates = [d for d in group_dialogs if d.id not in checked_ids][:15]
+            # Fast parallel probe on top 10 recently active group dialogs if not already detected
+            candidates = [d for d in group_dialogs if d.id not in checked_ids][:10]
             if candidates:
                 from telethon.tl.functions.channels import GetFullChannelRequest
                 from telethon.tl.functions.messages import GetFullChatRequest
@@ -2060,9 +2074,9 @@ class UserBot:
                         ent = d.entity
                         target_ent = await self.client.get_input_entity(ent)
                         if isinstance(ent, Channel) or hasattr(ent, "access_hash"):
-                            full = await self.client(GetFullChannelRequest(target_ent))
+                            full = await asyncio.wait_for(self.client(GetFullChannelRequest(target_ent)), timeout=3.0)
                         else:
-                            full = await self.client(GetFullChatRequest(getattr(ent, "id", d.id)))
+                            full = await asyncio.wait_for(self.client(GetFullChatRequest(getattr(ent, "id", d.id))), timeout=3.0)
                         g_call = full.full_chat.call
                         if g_call and not isinstance(g_call, GroupCallDiscarded):
                             return (d.id, d.title or f"Chat {d.id}", ent)
@@ -2082,7 +2096,7 @@ class UserBot:
 
     async def join_all_active_group_vcs(self) -> tuple:
         """
-        Scans all groups of this userbot, finds groups with active voice chats, and joins them.
+        Scans all groups of this userbot, finds groups with active voice chats, and joins them CONCURRENTLY.
         Returns (joined_count: int, total_active_vcs: int)
         """
         if not self.is_running or not self.client:
@@ -2092,22 +2106,24 @@ class UserBot:
         if not active_vcs:
             return 0, 0
 
-        joined_count = 0
         total_found = len(active_vcs)
+        joined_set = getattr(self, "joined_vcs", set())
 
-        for chat_id, title, entity in active_vcs:
+        async def _join_one(chat_id, title, entity):
+            if chat_id in joined_set:
+                if not hasattr(self, "joined_vc_titles") or self.joined_vc_titles is None:
+                    self.joined_vc_titles = {}
+                self.joined_vc_titles.setdefault(chat_id, title)
+                return True
             try:
-                if chat_id in getattr(self, "joined_vcs", set()):
-                    joined_count += 1
-                    continue
-
-                success, _ = await self.join_voice_chat(str(chat_id))
-                if success:
-                    joined_count += 1
+                success, _ = await self.join_voice_chat(str(chat_id), pre_resolved_entity=entity)
+                return bool(success)
             except Exception as e:
                 logger.warning(f"Could not join VC in {title} ({chat_id}): {e}")
-                continue
+                return False
 
+        res_list = await asyncio.gather(*[_join_one(cid, t, ent) for cid, t, ent in active_vcs], return_exceptions=True)
+        joined_count = sum(1 for r in res_list if r is True)
         return joined_count, total_found
 
     async def leave_voice_chat(self, chat_id: Optional[int] = None) -> tuple:
@@ -2126,6 +2142,8 @@ class UserBot:
                     logger.warning(f"Error leaving via pytgcalls: {e}")
                 try:
                     self.joined_vcs.discard(target_chat)
+                    if hasattr(self, "joined_vc_titles") and self.joined_vc_titles:
+                        self.joined_vc_titles.pop(target_chat, None)
                 except Exception:
                     pass
                     
@@ -2174,9 +2192,13 @@ class UserBot:
             finally:
                 if hasattr(self, "joined_vcs"):
                     self.joined_vcs.discard(cid)
+                if hasattr(self, "joined_vc_titles") and self.joined_vc_titles:
+                    self.joined_vc_titles.pop(cid, None)
 
         self.current_vc_chat_id = None
         self.current_vc_link = None
+        if hasattr(self, "joined_vc_titles") and self.joined_vc_titles:
+            self.joined_vc_titles.clear()
 
         if sess_data:
             sess_data["vc_chat_id"] = None
