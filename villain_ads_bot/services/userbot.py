@@ -1917,7 +1917,7 @@ class UserBot:
             joined = False
             if PYTGCALLS_AVAILABLE and PyTgCalls is not None:
                 try:
-                    pytg = await self.get_pytgcalls()
+                    pytg = await asyncio.wait_for(self.get_pytgcalls(), timeout=8.0)
                     if group_call and not isinstance(group_call, GroupCallDiscarded):
                         try:
                             bind_client = getattr(pytg._app, '_bind_client', None)
@@ -1938,31 +1938,24 @@ class UserBot:
                         try:
                             # Stream looped silence infinitely so Telegram never disconnects the WebRTC connection!
                             stream = MediaStream(silence_file, ffmpeg_parameters="-stream_loop -1")
-                            await self._safe_play(pytg, full_chat_id, stream)
+                            await asyncio.wait_for(self._safe_play(pytg, full_chat_id, stream), timeout=10.0)
                             joined = True
                         except Exception as join_err:
                             logger.debug(f"Initial silence stream play note: {join_err}")
                         if joined:
-                            # The userbot only joins to LISTEN - the microphone MUST stay muted.
-                            # PyTgCalls 2.x joins a call with muted=False, so we explicitly mute.
+                            # Mute in background so join_voice_chat returns in <1s
+                            self.is_muted = True
                             try:
-                                await utils.pytg_mute(pytg, full_chat_id)
-                                self.is_muted = True
-                                logger.info(f"Userbot {self.session_id} joined VC {full_chat_id} muted (listener mode).")
-                            except Exception as mute_err:
-                                logger.warning(f"Could not mute after joining VC: {mute_err}")
-                                # Fall back to a zero-volume stream so the mic stays silent.
-                                try:
-                                    await pytg.change_volume_call(full_chat_id, 0)
-                                except Exception:
-                                    pass
+                                asyncio.create_task(utils.pytg_mute(pytg, full_chat_id))
+                            except Exception:
+                                pass
                 except Exception as pytg_err:
                     logger.warning(f"PyTgCalls join attempt failed: {pytg_err}. Falling back to native MTProto...")
 
             # 6. Fallback to native MTProto JoinGroupCallRequest
             if not joined:
                 last_err = None
-                for attempt in range(5):
+                for attempt in range(2):
                     random_ssrc = random.randint(100000, 999999999)
                     try:
                         params_json = f'{{"transport":{{"webrtc":true}},"muted":true,"video_stopped":true,"ssrc":{random_ssrc}}}'
@@ -3215,7 +3208,7 @@ class UserBot:
         except Exception:
             pass
 
-    async def stop(self):
+    async def stop(self, preserve_status: bool = False):
         if not self.is_running:
             session_lock.release(self.session_id)
             return
@@ -3283,7 +3276,8 @@ class UserBot:
             
         sess_data = database.get_session(self.session_id)
         if sess_data:
-            sess_data["status"] = "stopped"
+            if not preserve_status:
+                sess_data["status"] = "stopped"
             
             # Try to restore profile branding before disconnecting
             if self.client and self.client.is_connected():

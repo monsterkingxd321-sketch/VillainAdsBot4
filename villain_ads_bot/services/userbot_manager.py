@@ -120,7 +120,7 @@ async def start_userbot(session_id: str, owner_id: Optional[int] = None) -> bool
         return True
     return False
 
-async def stop_userbot(session_id: str):
+async def stop_userbot(session_id: str, preserve_status: bool = False):
     """
     Stops a running UserBot instance.
     """
@@ -129,10 +129,10 @@ async def stop_userbot(session_id: str):
         for k in list(_running_bots.keys()):
             if _running_bots[k] is bot:
                 _running_bots.pop(k, None)
-        await bot.stop()
+        await bot.stop(preserve_status=preserve_status)
     elif session_id in _running_bots:
         bot = _running_bots.pop(session_id)
-        await bot.stop()
+        await bot.stop(preserve_status=preserve_status)
 
 async def stop_bot(session_id: str):
     """
@@ -346,13 +346,22 @@ async def remove_userbot(session_id: str):
 
 async def stop_all_bots():
     """
-    Stops all currently running userbots.
+    Stops all currently running userbots cleanly on shutdown/restart while preserving
+    their 'running' status in MongoDB so they auto-resume on restart/rehost.
     """
-    logger.info("Stopping all active userbots...")
-    session_ids = list(_running_bots.keys())
-    for s_id in session_ids:
-        await stop_userbot(s_id)
-    logger.info("All userbots stopped.")
+    logger.info("Stopping all active userbots (preserving online status for resume)...")
+    seen_bots = set()
+    unique_ids = []
+    for s_id, bot in list(_running_bots.items()):
+        if id(bot) not in seen_bots:
+            seen_bots.add(id(bot))
+            unique_ids.append(s_id)
+    if unique_ids:
+        await asyncio.gather(
+            *[stop_userbot(s_id, preserve_status=True) for s_id in unique_ids],
+            return_exceptions=True,
+        )
+    logger.info("All userbots stopped cleanly.")
 
 async def clone_profile(session_id: str, target: Any, clone_type: str = "complete", fallback_client=None, target_entity=None) -> tuple:
     """

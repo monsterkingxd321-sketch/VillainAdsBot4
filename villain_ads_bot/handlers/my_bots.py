@@ -1074,17 +1074,21 @@ def register_handlers(client):
         phone = event.pattern_match.group(1).strip()
         text = (
             f"<blockquote><b>» 🎙️ Voice Chat Joining Options ({phone})</b>\n\n"
-            f"• <b>Single Group VC :</b> Connect userbot to a specific group VC via invite link or username.\n"
-            f"• <b>All Active VCs :</b> Sweep all groups where userbot is added and join any active voice chat.\n\n"
+            f"• <b>Single VC :</b> Connect userbot to a specific group VC via link, username, or Chat ID.\n"
+            f"• <b>Multiple VCs :</b> Connect userbot to multiple VCs at once (comma/newline/space separated).\n"
+            f"• <b>All Active VCs :</b> Auto-scan joined groups and join every active voice chat without links.\n\n"
             f"<i>Choose an option below:</i></blockquote>"
         )
         buttons = [
             [
                 utils.styled_button("🎙️ Join Single VC", f"vc_join_{phone}", style="success"),
-                utils.styled_button("📡 Join All Active VCs", f"vc_join_all_{phone}", style="success")
+                utils.styled_button("🎶 Join Multiple VCs", f"vc_join_multi_{phone}", style="success"),
             ],
             [
-                utils.styled_button("🔙 Back To VC Menu", f"vc_menu_{phone}", style="primary")
+                utils.styled_button("📡 Join All Active VCs", f"vc_join_all_{phone}", style="primary"),
+            ],
+            [
+                utils.styled_button("🔙 Back To VC Menu", f"vc_menu_{phone}", style="primary"),
             ]
         ]
         try:
@@ -1301,17 +1305,21 @@ def register_handlers(client):
     async def all_slots_vc_join_opts_callback(event):
         text = (
             "<blockquote><b>» 🎙️ Voice Chat Joining Options (All Slots)</b>\n\n"
-            "• <b>Single Group VC :</b> Connect all userbots to a specific group VC via invite link.\n"
-            "• <b>All Active VCs :</b> Sweep all groups across all userbots and join active voice chats.\n\n"
+            "• <b>Single VC :</b> Connect all userbots to a specific group VC via link, username, or Chat ID.\n"
+            "• <b>Multiple VCs :</b> Connect all userbots to multiple VCs at once (comma/newline/space separated).\n"
+            "• <b>All Active VCs :</b> Auto-scan joined groups across all userbots and join every active VC without links.\n\n"
             "<i>Choose an option below:</i></blockquote>"
         )
         buttons = [
             [
                 utils.styled_button("🎙️ Join Single VC", "all_slots_vc_join", style="success"),
-                utils.styled_button("📡 Join All Active VCs", "all_slots_vc_join_all", style="success")
+                utils.styled_button("🎶 Join Multiple VCs", "all_slots_vc_join_multi", style="success"),
             ],
             [
-                utils.styled_button("🔙 Back To VC Menu", "all_slots_vc_menu", style="primary")
+                utils.styled_button("📡 Join All Active VCs", "all_slots_vc_join_all", style="primary"),
+            ],
+            [
+                utils.styled_button("🔙 Back To VC Menu", "all_slots_vc_menu", style="primary"),
             ]
         ]
         try:
@@ -1901,15 +1909,16 @@ def register_handlers(client):
             p = s.get("phone") or s.get("session_id")
             if not p:
                 return 0, 0
-            if not userbot_manager.is_bot_running(p):
-                try:
-                    await userbot_manager.start_userbot(p, user_id)
-                except Exception:
+            try:
+                if not userbot_manager.is_bot_running(p):
+                    await asyncio.wait_for(userbot_manager.start_userbot(p, user_id), timeout=10.0)
+                bot_obj = userbot_manager.find_running_bot(p)
+                if not bot_obj:
                     return 0, 0
-            bot_obj = userbot_manager.find_running_bot(p)
-            if not bot_obj:
+                return await asyncio.wait_for(bot_obj.join_all_active_group_vcs(), timeout=15.0)
+            except Exception as exc:
+                logger.warning(f"all_slots_vc_join_all timeout/error for {p}: {exc}")
                 return 0, 0
-            return await bot_obj.join_all_active_group_vcs()
 
         res_list = await asyncio.gather(*[_ensure_and_join_all(s) for s in sessions], return_exceptions=True)
         total_joined = 0
@@ -2938,6 +2947,29 @@ def register_handlers(client):
         except Exception:
             await event.respond(prompt_text, buttons=buttons)
 
+    @client.on(events.CallbackQuery(pattern="^all_slots_vc_join_multi$"))
+    async def all_slots_vc_join_multi_callback(event):
+        try:
+            await event.answer()
+        except Exception:
+            pass
+        user_id = _admin_impersonation.get(event.sender_id, event.sender_id)
+        sessions = get_effective_sessions(event.sender_id)
+        if not sessions:
+            await event.answer("⚠️ No userbot slots found. Please login a bot first!", alert=True)
+            return
+        _bot_action_states[user_id] = {"action": "WAITING_FOR_ALL_VC_LINK"}
+        prompt_text = (
+            f"<blockquote><b>» 🎶 Join Multiple Voice Chats (All {len(sessions)} Slots)</b>\n\n"
+            f"Send all Group Links, Usernames, or Chat IDs separated by <b>newlines, commas, or spaces</b>.\n"
+            f"⚡ <i>All userbots will join every VC concurrently!</i></blockquote>"
+        )
+        buttons = [[utils.styled_button("🔙 Cancel", "all_slots_vc_join_opts", style="primary")]]
+        try:
+            await event.edit(prompt_text, buttons=buttons, parse_mode="html")
+        except Exception:
+            await event.respond(prompt_text, buttons=buttons, parse_mode="html")
+
     # ------------------ Bulk Broadcast Sub-Menu (All) ------------------
     @client.on(events.CallbackQuery(pattern="^all_slots_set_broadcast$"))
     async def all_slots_set_broadcast_callback(event):
@@ -3402,6 +3434,32 @@ def register_handlers(client):
             await event.edit(prompt_text, buttons=buttons)
         except Exception:
             await event.respond(prompt_text, buttons=buttons)
+
+    @client.on(events.CallbackQuery(pattern=r"^vc_join_multi_(.+)$"))
+    async def vc_join_multi_callback(event):
+        try:
+            await event.answer()
+        except Exception:
+            pass
+        phone = event.pattern_match.group(1)
+        user_id = event.sender_id
+        if not userbot_manager.is_bot_running(phone):
+            await event.answer("⚠️ Userbot must be running to join VCs.", alert=True)
+            return
+        _bot_action_states[user_id] = {
+            "phone": phone,
+            "action": "WAITING_FOR_VC_LINK",
+        }
+        prompt_text = (
+            f"<blockquote><b>» 🎶 Join Multiple Voice Chats ({phone})</b>\n\n"
+            f"Send all Group Links, Usernames, or Chat IDs separated by <b>newlines, commas, or spaces</b>.\n"
+            f"⚡ <i>The userbot will join all of them concurrently!</i></blockquote>"
+        )
+        buttons = [[utils.styled_button("🔙 Cancel", f"vc_join_opts_{phone}", style="primary")]]
+        try:
+            await event.edit(prompt_text, buttons=buttons, parse_mode="html")
+        except Exception:
+            await event.respond(prompt_text, buttons=buttons, parse_mode="html")
 
     @client.on(events.CallbackQuery(pattern=r"^vc_join_grp_(.+)$"))
     async def vc_join_grp_callback(event):
