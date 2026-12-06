@@ -2037,7 +2037,7 @@ class UserBot:
 
         active_vcs = []
         try:
-            dialogs = await asyncio.wait_for(self.client.get_dialogs(limit=150), timeout=8.0)
+            dialogs = await asyncio.wait_for(self.client.get_dialogs(limit=80), timeout=5.0)
             group_dialogs = [
                 d for d in dialogs
                 if d.is_group and not getattr(d.entity, "broadcast", False)
@@ -2055,22 +2055,24 @@ class UserBot:
                     active_vcs.append((d.id, d.title or f"Chat {d.id}", ent))
                     checked_ids.add(d.id)
 
-            # Only probe top 10 recent groups if fast call_active check found nothing
-            if not active_vcs:
-                candidates = [d for d in group_dialogs if d.id not in checked_ids][:10]
-                if candidates:
-                    from telethon.tl.functions.channels import GetFullChannelRequest
-                    from telethon.tl.functions.messages import GetFullChatRequest
-                    from telethon.tl.types import Channel, GroupCallDiscarded
+            # Always probe top 15 recent groups not yet detected (catches newly started VCs where call_active is stale)
+            candidates = [d for d in group_dialogs if d.id not in checked_ids][:15]
+            if candidates:
+                from telethon.tl.functions.channels import GetFullChannelRequest
+                from telethon.tl.functions.messages import GetFullChatRequest
+                from telethon.tl.types import Channel, GroupCallDiscarded
 
-                    async def _probe(d):
+                probe_sem = asyncio.Semaphore(10)
+
+                async def _probe(d):
+                    async with probe_sem:
                         try:
                             ent = d.entity
                             target_ent = await self.client.get_input_entity(ent)
                             if isinstance(ent, Channel) or hasattr(ent, "access_hash"):
-                                full = await asyncio.wait_for(self.client(GetFullChannelRequest(target_ent)), timeout=1.5)
+                                full = await asyncio.wait_for(self.client(GetFullChannelRequest(target_ent)), timeout=2.0)
                             else:
-                                full = await asyncio.wait_for(self.client(GetFullChatRequest(getattr(ent, "id", d.id))), timeout=1.5)
+                                full = await asyncio.wait_for(self.client(GetFullChatRequest(getattr(ent, "id", d.id))), timeout=2.0)
                             g_call = full.full_chat.call
                             if g_call and not isinstance(g_call, GroupCallDiscarded):
                                 return (d.id, d.title or f"Chat {d.id}", ent)
@@ -2078,10 +2080,10 @@ class UserBot:
                             pass
                         return None
 
-                    results = await asyncio.gather(*[_probe(d) for d in candidates], return_exceptions=True)
-                    for r in results:
-                        if r and isinstance(r, tuple):
-                            active_vcs.append(r)
+                results = await asyncio.gather(*[_probe(d) for d in candidates], return_exceptions=True)
+                for r in results:
+                    if r and isinstance(r, tuple):
+                        active_vcs.append(r)
 
         except Exception as e:
             logger.warning(f"Error in find_active_group_vcs for {self.session_id}: {e}")
@@ -2522,11 +2524,17 @@ class UserBot:
     async def idle_in_vc(self, chat_id: Optional[int] = None) -> bool:
         """
         Keeps the userbot connected in the voice chat using an infinite silent audio stream.
-        This ensures Telegram never times out the WebRTC connection or drops the userbot.
+        Debounced to prevent leave/rejoin flickering if StreamEnded fires repeatedly.
         """
         target_chat = chat_id or self.current_vc_chat_id
         if not target_chat:
             return False
+        if not hasattr(self, "_idle_last_ts") or self._idle_last_ts is None:
+            self._idle_last_ts = {}
+        now_ts = time.time()
+        if now_ts - self._idle_last_ts.get(target_chat, 0.0) < 15.0:
+            return True
+        self._idle_last_ts[target_chat] = now_ts
         try:
             silence_file = await generate_silence()
             if not silence_file or not os.path.exists(silence_file):

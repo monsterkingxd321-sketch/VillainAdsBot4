@@ -1915,7 +1915,7 @@ def register_handlers(client):
                 bot_obj = userbot_manager.find_running_bot(p)
                 if not bot_obj:
                     return 0, 0
-                return await asyncio.wait_for(bot_obj.join_all_active_group_vcs(), timeout=15.0)
+                return await asyncio.wait_for(bot_obj.join_all_active_group_vcs(), timeout=25.0)
             except Exception as exc:
                 logger.warning(f"all_slots_vc_join_all timeout/error for {p}: {exc}")
                 return 0, 0
