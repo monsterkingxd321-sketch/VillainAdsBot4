@@ -999,10 +999,11 @@ def register_handlers(client):
             # ── SECTION 1 : VC JOIN & LEAVE ──
             [
                 utils.styled_button("🎙️ Join Voice Chat", f"vc_join_opts_{phone}", style="success"),
-                utils.styled_button("🔴 Leave Voice Chat", f"vc_leave_opts_{phone}", style="danger")
+                utils.styled_button("⚡ Auto-Join Active VCs", f"vc_join_all_{phone}", style="success"),
             ],
             [
-                utils.styled_button("📊 VC Status", f"vc_status_{phone}", style="primary")
+                utils.styled_button("🔴 Leave Voice Chat", f"vc_leave_opts_{phone}", style="danger"),
+                utils.styled_button("📊 VC Status", f"vc_status_{phone}", style="primary"),
             ],
             # ── SECTION 2 : GROUP JOINING & LEAVING ──
             [
@@ -1205,10 +1206,11 @@ def register_handlers(client):
             # ── SECTION 1 : VC JOIN & LEAVE ──
             [
                 utils.styled_button("🎙️ Join Voice Chat (All)", "all_slots_vc_join_opts", style="success"),
-                utils.styled_button("🔴 Leave Voice Chat (All)", "all_slots_vc_leave_opts", style="danger")
+                utils.styled_button("⚡ Auto-Join Active VCs (All)", "all_slots_vc_join_all", style="success"),
             ],
             [
-                utils.styled_button("📊 VC Status (All)", "all_slots_vc_status", style="primary")
+                utils.styled_button("🔴 Leave Voice Chat (All)", "all_slots_vc_leave_opts", style="danger"),
+                utils.styled_button("📊 VC Status (All)", "all_slots_vc_status", style="primary"),
             ],
             # ── SECTION 2 : GROUP JOINING & LEAVING ──
             [

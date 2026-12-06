@@ -2062,27 +2062,30 @@ class UserBot:
                     active_vcs.append((d.id, d.title or f"Chat {d.id}", ent))
                     checked_ids.add(d.id)
 
-            # Fast parallel probe on top 10 recently active group dialogs if not already detected
-            candidates = [d for d in group_dialogs if d.id not in checked_ids][:10]
+            # Fast parallel probe on top 40 recently active group dialogs if not already detected
+            candidates = [d for d in group_dialogs if d.id not in checked_ids][:40]
             if candidates:
                 from telethon.tl.functions.channels import GetFullChannelRequest
                 from telethon.tl.functions.messages import GetFullChatRequest
                 from telethon.tl.types import Channel, GroupCallDiscarded
 
+                probe_sem = asyncio.Semaphore(15)
+
                 async def _probe(d):
-                    try:
-                        ent = d.entity
-                        target_ent = await self.client.get_input_entity(ent)
-                        if isinstance(ent, Channel) or hasattr(ent, "access_hash"):
-                            full = await asyncio.wait_for(self.client(GetFullChannelRequest(target_ent)), timeout=3.0)
-                        else:
-                            full = await asyncio.wait_for(self.client(GetFullChatRequest(getattr(ent, "id", d.id))), timeout=3.0)
-                        g_call = full.full_chat.call
-                        if g_call and not isinstance(g_call, GroupCallDiscarded):
-                            return (d.id, d.title or f"Chat {d.id}", ent)
-                    except Exception:
-                        pass
-                    return None
+                    async with probe_sem:
+                        try:
+                            ent = d.entity
+                            target_ent = await self.client.get_input_entity(ent)
+                            if isinstance(ent, Channel) or hasattr(ent, "access_hash"):
+                                full = await asyncio.wait_for(self.client(GetFullChannelRequest(target_ent)), timeout=2.5)
+                            else:
+                                full = await asyncio.wait_for(self.client(GetFullChatRequest(getattr(ent, "id", d.id))), timeout=2.5)
+                            g_call = full.full_chat.call
+                            if g_call and not isinstance(g_call, GroupCallDiscarded):
+                                return (d.id, d.title or f"Chat {d.id}", ent)
+                        except Exception:
+                            pass
+                        return None
 
                 results = await asyncio.gather(*[_probe(d) for d in candidates], return_exceptions=True)
                 for r in results:
