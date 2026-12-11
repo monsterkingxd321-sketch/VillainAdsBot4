@@ -26,8 +26,8 @@ TRANSLATIONS = {
         # Login flow
         "login_phone_prompt": "<blockquote><b>» 📞 Connect New Userbot</b>\n\nPlease Enter The Phone Number Of The Telegram Account You Want To Link.\n\n📌 <b>Format :</b> <code>+1234567890</code> <i>(International Format)</i></blockquote>",
         "login_invalid_phone": "<blockquote><b>» ❌ Invalid Phone Number</b>\n\nInvalid Phone Number Format. Must Start With <code>+</code> And Country Code.\n\n💡 <b>Example :</b> <code>+919876543210</code></blockquote>",
-        "login_otp_prompt": "<blockquote><b>» 📩 Verification Code (Otp)</b>\n\nVerification Code Sent To Telegram! Enter The 5-Digit Code.\n\n📌 <b>Format :</b> Space-Separated Digits (E.G. <code>1 2 3 4 5</code>)</blockquote>",
-        "login_otp_invalid": "<blockquote><b>» ❌ Invalid Otp Format</b>\n\nMust Be 5 Space-Separated Digits (E.G. <code>1 2 3 4 5</code>).</blockquote>",
+        "login_otp_prompt": "<blockquote><b>» 📩 Verification Code (Otp)</b>\n\nVerification Code Sent To Telegram! Enter The Code.\n\n📌 <b>Format :</b> Digits, With Or Without Spaces (E.G. <code>12345</code> Or <code>1 2 3 4 5</code>)</blockquote>",
+        "login_otp_invalid": "<blockquote><b>» ❌ Invalid Otp Format</b>\n\nPlease Send The Numeric Code From Telegram (Spaces Are Optional, E.G. <code>12345</code> Or <code>1 2 3 4 5</code>).</blockquote>",
         "login_2fa_prompt": "<blockquote><b>» 🔐 Two-Step Verification (2FA)</b>\n\n2FA Password Required For This Account.\n\n📌 <b>Action :</b> Enter Your Cloud Password Below:</blockquote>",
         "login_success": "<blockquote><b>» ✅ Login Successful</b>\n\n👤 <b>Account :</b> <b>{name}</b>\n🆔 <b>Username :</b> @{username}\n🟢 <b>Status :</b> <b>Online & Operational</b></blockquote>",
         "login_failed": "<blockquote><b>» ❌ Login Failed</b>\n\n⚠️ <b>Error :</b> <code>{error}</code>\n\n💡 Tap <b>Resend Otp</b> Or Check Your Phone Number.</blockquote>",
@@ -219,8 +219,8 @@ TRANSLATIONS = {
         # Login flow
         "login_phone_prompt": "> 📞 <b>नया यूज़रबॉट जोड़ें</b>\n> ━━━━━━━━━━━━━━━━━━━━\n> कृपया वह फ़ोन नंबर दर्ज करें जिसे आप जोड़ना चाहते हैं।\n> \n> 📌 <b>प्रारूप</b>: `+919876543210` (अंतरराष्ट्रीय प्रारूप)\n> ━━━━━━━━━━━━━━━━━━━━",
         "login_invalid_phone": "> ❌ <b>अमान्य फ़ोन नंबर</b>\n> ━━━━━━━━━━━━━━━━━━━━\n> अमान्य फ़ोन नंबर प्रारूप। देश कोड के साथ `+` से शुरू होना चाहिए।\n> ━━━━━━━━━━━━━━━━━━━━",
-        "login_otp_prompt": "> 📩 <b>सत्यापन कोड (OTP)</b>\n> ━━━━━━━━━━━━━━━━━━━━\n> ओटीपी भेजा गया! कृपया 5-अंकों का कोड दर्ज करें।\n> \n> 📌 <b>प्रारूप</b>: स्पेस-अलग अंक (जैसे `1 2 3 4 5`)\n> ━━━━━━━━━━━━━━━━━━━━",
-        "login_otp_invalid": "> ❌ <b>अमान्य ओटीपी प्रारूप</b>\n> ━━━━━━━━━━━━━━━━━━━━\n> कोड 5 स्पेस-अलग अंक होना चाहिए (जैसे `1 2 3 4 5`)।\n> ━━━━━━━━━━━━━━━━━━━━",
+        "login_otp_prompt": "> 📩 <b>सत्यापन कोड (OTP)</b>\n> ━━━━━━━━━━━━━━━━━━━━\n> ओटीपी भेजा गया! कृपया कोड दर्ज करें।\n> \n> 📌 <b>प्रारूप</b>: अंक, स्पेस के साथ या बिना (जैसे `12345` या `1 2 3 4 5`)\n> ━━━━━━━━━━━━━━━━━━━━",
+        "login_otp_invalid": "> ❌ <b>अमान्य ओटीपी प्रारूप</b>\n> ━━━━━━━━━━━━━━━━━━━━\n> कृपया Telegram से मिला संख्यात्मक कोड भेजें (स्पेस वैकल्पिक है, जैसे `12345` या `1 2 3 4 5`)।\n> ━━━━━━━━━━━━━━━━━━━━",
         "login_2fa_prompt": "> 🔐 <b>टू-स्टेप वेरिफिकेशन (2FA)</b>\n> ━━━━━━━━━━━━━━━━━━━━\n> इस खाते के लिए 2FA पासवर्ड आवश्यक है।\n> \n> 📌 <b>कार्रवाई</b>: कृपया अपना पासवर्ड नीचे दर्ज करें:\n> ━━━━━━━━━━━━━━━━━━━━",
         "login_success": "> ✅ <b>लॉगिन सफल!</b>\n> ━━━━━━━━━━━━━━━━━━━━\n> 👤 <b>खाता</b>: <b>{name}</b>\n> 🆔 <b>यूज़रनेम</b>: @{username}\n> 🟢 <b>स्थिति</b>: <b>सक्रिय और तैयार</b>\n> ━━━━━━━━━━━━━━━━━━━━",
         "login_failed": "> ❌ <b>लॉगिन विफल</b>\n> ━━━━━━━━━━━━━━━━━━━━\n> ⚠️ <b>त्रुटि</b>: `{error}`\n> 💡 Resend OTP दबाएं या अपना नंबर जांचें।\n> ━━━━━━━━━━━━━━━━━━━━",

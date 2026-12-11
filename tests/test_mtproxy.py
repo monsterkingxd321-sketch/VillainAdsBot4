@@ -14,6 +14,14 @@ from villain_ads_bot.services import proxy_rotation
 
 database.db_init()
 
+# Clear leftovers from an interrupted earlier run (async session writes can
+# otherwise complete after a test delete and re-create the document).
+database.flush_pending_writes()
+if database._db is not None:
+    database._db.sessions.delete_many(
+        {"session_id": {"$regex": "^(PROXY-TEST-|ROT-TEST|STICKY-)"}}
+    )
+
 FAILED = []
 
 
@@ -151,6 +159,7 @@ check("the assigned proxy is persisted and comes from the pool",
 # the pool never silently changes a running account
 check("the pool refresh only adds", len(proxy_tool.get_pool()) >= len(pool_before))
 
+database.flush_pending_writes()
 database._db.sessions.delete_many({"session_id": {"$in": [test_sid, test_sid2]}})
 # clean the test proxies out of the pool again
 for host in added_hosts:

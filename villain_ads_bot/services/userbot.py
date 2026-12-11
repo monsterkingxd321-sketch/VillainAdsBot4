@@ -758,6 +758,10 @@ async def join_vc_by_link(client: TelegramClient, link: str) -> tuple:
             last_err = None
             for attempt in range(max_retries):
                 random_ssrc = random.randint(100000, 999999999)
+                params_json = (
+                    f'{{"transport":{{"webrtc":true}},"muted":true,'
+                    f'"video_stopped":true,"ssrc":{random_ssrc}}}'
+                )
                 try:
                     my_input_peer = None
                     try:
@@ -2205,6 +2209,126 @@ class UserBot:
         msg = f"Successfully left {max(left_count, 1)} voice chat(s)." if left_count > 0 else "Left all voice chats."
         return max(left_count, 1 if chats_to_leave else 0), msg
 
+    async def leave_all_groups(self, max_concurrent: int = 3) -> tuple:
+        """
+        Leaves every group / supergroup this userbot is currently a member of.
+        Broadcast channels are never touched.
+
+        Returns (left_count: int, failed_count: int, total_groups: int).
+        """
+        if not self.is_running or not self.client:
+            return 0, 0, 0
+
+        try:
+            async with _dialog_fetch_semaphore:
+                dialogs = await asyncio.wait_for(
+                    self.client.get_dialogs(limit=None), timeout=60.0
+                )
+        except Exception as e:
+            logger.error(f"leave_all_groups: could not fetch dialogs for {self.session_id}: {e}")
+            return 0, 0, 0
+
+        groups = [
+            d for d in dialogs
+            if d.is_group and not getattr(d.entity, "broadcast", False)
+        ]
+        total = len(groups)
+        if total == 0:
+            return 0, 0, 0
+
+        from telethon.tl.functions.channels import LeaveChannelRequest
+        from telethon.tl.functions.messages import DeleteChatUserRequest
+        from telethon.tl.types import Channel, Chat
+
+        sem = asyncio.Semaphore(max(1, int(max_concurrent)))
+        counter_lock = asyncio.Lock()
+        left_count = 0
+        failed_count = 0
+
+        # Resolve "me" once instead of once per basic group.
+        try:
+            me_input = await self.client.get_input_entity("me")
+        except Exception:
+            me_input = None
+
+        async def _do_leave(entity) -> bool:
+            if isinstance(entity, Channel):
+                await self.client(LeaveChannelRequest(entity))
+                return True
+            if isinstance(entity, Chat):
+                me = me_input or await self.client.get_input_entity("me")
+                await self.client(DeleteChatUserRequest(chat_id=entity.id, user_id=me))
+                return True
+            # Exotic fallback (e.g. ChatForbidden / unknown group peer)
+            try:
+                await self.client.delete_dialog(entity)
+                return True
+            except Exception:
+                # Last resort: use the raw id
+                me = me_input or await self.client.get_input_entity("me")
+                await self.client(DeleteChatUserRequest(chat_id=getattr(entity, "id"), user_id=me))
+                return True
+
+        async def _leave_one(d):
+            nonlocal left_count, failed_count
+            entity = d.entity
+            title = getattr(entity, "title", None) or getattr(d, "name", None) or f"Chat {d.id}"
+            async with sem:
+                for attempt in range(3):
+                    try:
+                        await _do_leave(entity)
+                        async with counter_lock:
+                            left_count += 1
+                        logger.info(f"Userbot {self.session_id} left group {title} ({d.id})")
+                        return
+                    except Exception as e:
+                        err_text = str(e).lower()
+                        # If we already left / entity is gone, treat it as success.
+                        if any(k in err_text for k in (
+                            "not a participant", "user not participant",
+                            "chat not found", "channel invalid", "not found",
+                            "peer_id_invalid",
+                        )):
+                            async with counter_lock:
+                                left_count += 1
+                            return
+                        wait = _flood_wait_seconds(e)
+                        if wait and attempt < 2:
+                            wait = min(wait, 120)
+                            logger.warning(
+                                f"Flood wait {wait}s while leaving {title} on {self.session_id}; retrying."
+                            )
+                            await asyncio.sleep(wait)
+                            continue
+                        logger.warning(f"Could not leave group {title} ({d.id}) on {self.session_id}: {e}")
+                        async with counter_lock:
+                            failed_count += 1
+                        return
+
+        await asyncio.gather(*[_leave_one(d) for d in groups], return_exceptions=True)
+
+        # Invalidate caches so the next broadcast/status reflects the change immediately.
+        try:
+            self.groups_cache = None
+            self.groups_cache_time = 0.0
+        except Exception:
+            pass
+
+        try:
+            sess_data = database.get_session(self.session_id)
+            if sess_data:
+                stats = sess_data.setdefault("stats", {})
+                stats["group_count"] = max(0, int(stats.get("group_count", 0)) - left_count)
+                database.save_session(sess_data)
+        except Exception:
+            pass
+
+        logger.info(
+            f"Userbot {self.session_id}: leave_all_groups finished - "
+            f"left={left_count}, failed={failed_count}, total={total}"
+        )
+        return left_count, failed_count, total
+
     async def get_pytgcalls(self):
         if not PYTGCALLS_AVAILABLE or PyTgCalls is None:
             raise RuntimeError("PyTgCalls is not available or supported in this environment.")
@@ -2241,7 +2365,7 @@ class UserBot:
                                     active_bot = active.get("bot") if isinstance(active, dict) else None
                                     if active_bot and active_bot != self:
                                         logger.info(f"StreamEnded on companion userbot {self.session_id}: idling in VC {raw_chat_id}")
-                                        await self.idle_in_vc(raw_chat_id)
+                                        await self.idle_in_vc(raw_chat_id, force=True)
                                         return
 
                                     # 2. Debounce check: Ignore premature StreamEnded caused by stream switch from idle/silence
@@ -2279,7 +2403,7 @@ class UserBot:
                                         # Silence/idle stream finished. Userbot is idling in VC.
                                         # DO NOT leave voice chat! Keep userbot in VC with idle stream.
                                         logger.info(f"StreamEnded for idle VC {raw_chat_id} on userbot {self.session_id}: keeping connected.")
-                                        await self.idle_in_vc(raw_chat_id)
+                                        await self.idle_in_vc(raw_chat_id, force=True)
                             except Exception as e:
                                 logger.error(f"Error in handle_stream_update: {e}")
                 except Exception as reg_err:
@@ -2312,7 +2436,7 @@ class UserBot:
                                 active_bot = active.get("bot") if isinstance(active, dict) else None
                                 if active_bot and active_bot != self:
                                     logger.info(f"on_stream_end on companion userbot {self.session_id}: idling in VC {raw_chat_id}")
-                                    await self.idle_in_vc(raw_chat_id)
+                                    await self.idle_in_vc(raw_chat_id, force=True)
                                     return
 
                                 # 2. Debounce check
@@ -2348,7 +2472,7 @@ class UserBot:
                                         await self.stop_song(raw_chat_id, leave_vc=False)
                                 else:
                                     logger.info(f"on_stream_end for idle VC {raw_chat_id} on userbot {self.session_id}: keeping connected.")
-                                    await self.idle_in_vc(raw_chat_id)
+                                    await self.idle_in_vc(raw_chat_id, force=True)
                         except Exception as e:
                             logger.error(f"Error in on_stream_end: {e}")
                 except Exception as reg_err:
@@ -2521,10 +2645,11 @@ class UserBot:
             utils.report_error(f"userbot.unmute_mic:{self.session_id}", e)
             return False, "Failed to unmute the microphone."
 
-    async def idle_in_vc(self, chat_id: Optional[int] = None) -> bool:
+    async def idle_in_vc(self, chat_id: Optional[int] = None, force: bool = False) -> bool:
         """
         Keeps the userbot connected in the voice chat using an infinite silent audio stream.
         Debounced to prevent leave/rejoin flickering if StreamEnded fires repeatedly.
+        Set ``force=True`` when a stream genuinely ended and silence MUST be re-armed.
         """
         target_chat = chat_id or self.current_vc_chat_id
         if not target_chat:
@@ -2532,7 +2657,12 @@ class UserBot:
         if not hasattr(self, "_idle_last_ts") or self._idle_last_ts is None:
             self._idle_last_ts = {}
         now_ts = time.time()
-        if now_ts - self._idle_last_ts.get(target_chat, 0.0) < 15.0:
+        # A forced re-arm still gets a tiny guard so a burst of StreamEnded
+        # events cannot spin in a tight loop, but it should not be swallowed
+        # by the normal 15-second debounce (which caused bots to drop out of VC
+        # when a short track ended right after a previous idle cycle).
+        debounce_window = 2.0 if force else 15.0
+        if now_ts - self._idle_last_ts.get(target_chat, 0.0) < debounce_window:
             return True
         self._idle_last_ts[target_chat] = now_ts
         try:
@@ -2589,7 +2719,7 @@ class UserBot:
                     self.current_vc_chat_id = None
                     self.current_vc_link = None
             else:
-                await self.idle_in_vc(target_chat)
+                await self.idle_in_vc(target_chat, force=True)
 
             self.is_muted = False
             self.current_song = None

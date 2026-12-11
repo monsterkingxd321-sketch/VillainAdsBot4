@@ -320,6 +320,7 @@ async def _deliver(item):
         "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
         "⚠️ <i>These errors are visible to the owner only. End users receive a generic message.</i>"
     )
+    full = header + "\n\n" + body
     for chunk in _chunks(full):
         await _send_to_log_group(chunk)
         # Note: Direct owner messaging disabled so owner's DM is not spammed.

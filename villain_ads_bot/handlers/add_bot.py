@@ -8,7 +8,7 @@ import time
 import uuid
 import sqlite3
 import qrcode
-from telethon import events, TelegramClient
+from telethon import Button, events, TelegramClient
 from telethon.tl import types, functions
 from telethon.sessions import StringSession, SQLiteSession
 from telethon.sessions.sqlite import CURRENT_VERSION
@@ -17,6 +17,8 @@ from telethon.errors import (
     PasswordHashInvalidError,
     PhoneCodeInvalidError,
     PhoneCodeExpiredError,
+    PhoneCodeEmptyError,
+    PhoneCodeHashEmptyError,
     FloodWaitError,
     PhoneNumberBannedError,
     PhoneNumberInvalidError,
@@ -226,8 +228,8 @@ def format_otp_sent_message(phone: str, sent_code, lang: str = "en") -> str:
                 f"<blockquote><b>» 📩 सत्यापन कोड (OTP) भेजा गया!</b>\n\n"
                 f"📱 <b>गंतव्य :</b> <b>Official Telegram App (In-App Chat)</b>\n"
                 f"💬 कोड <code>{phone}</code> के <b>Telegram App</b> के अंदर नीले टिक वाली <b>'Telegram'</b> आधिकारिक चैट में भेजा गया है।\n\n"
-                f"⚠️ <b>जरूरी :</b> यह SIM पर साधारण SMS के रूप में <b>नहीं</b> आएगा! अपना Telegram App खोलें और 'Telegram' चैट से 5-अंकों का कोड देखें।\n\n"
-                f"✍️ <b>5-अंकों का कोड यहाँ भेजें (उदा. <code>1 2 3 4 5</code>) :</b></blockquote>"
+                f"⚠️ <b>जरूरी :</b> यह SIM पर साधारण SMS के रूप में <b>नहीं</b> आएगा! अपना Telegram App खोलें और 'Telegram' चैट से कोड देखें।\n\n"
+                f"✍️ <b>कोड यहाँ भेजें (उदा. <code>12345</code> या <code>1 2 3 4 5</code>) :</b></blockquote>"
             )
         else:
             return (
@@ -235,26 +237,26 @@ def format_otp_sent_message(phone: str, sent_code, lang: str = "en") -> str:
                 f"📱 <b>Destination :</b> <b>Official Telegram App (In-App Chat)</b>\n"
                 f"💬 The code was sent to the official <b>'Telegram'</b> service chat (with blue verification badge) on your active Telegram app for <code>{phone}</code>.\n\n"
                 f"⚠️ <b>Important :</b> Telegram delivers this code <b>inside the Telegram App</b>, NOT via phone SMS! Please open your Telegram app to see the code.\n\n"
-                f"✍️ <b>Enter The 5-Digit Code Below (e.g. <code>1 2 3 4 5</code>) :</b></blockquote>"
+                f"✍️ <b>Enter The Code Below (e.g. <code>12345</code> or <code>1 2 3 4 5</code>) :</b></blockquote>"
             )
     elif isinstance(code_type, types.auth.SentCodeTypeSms):
         if lang == "hi":
             return (
                 f"<blockquote><b>» 📩 SMS कोड भेजा गया!</b>\n\n"
-                f"📱 5-अंकों का सत्यापन कोड <code>{phone}</code> पर SMS द्वारा भेजा गया है।\n\n"
-                f"✍️ <b>5-अंकों का कोड यहाँ भेजें (उदा. <code>1 2 3 4 5</code>) :</b></blockquote>"
+                f"📱 सत्यापन कोड <code>{phone}</code> पर SMS द्वारा भेजा गया है।\n\n"
+                f"✍️ <b>कोड यहाँ भेजें (उदा. <code>12345</code> या <code>1 2 3 4 5</code>) :</b></blockquote>"
             )
         else:
             return (
                 f"<blockquote><b>» 📩 SMS Code Sent!</b>\n\n"
-                f"📱 A 5-digit verification code has been sent via SMS to <code>{phone}</code>.\n\n"
-                f"✍️ <b>Enter The 5-Digit Code Below (e.g. <code>1 2 3 4 5</code>) :</b></blockquote>"
+                f"📱 A verification code has been sent via SMS to <code>{phone}</code>.\n\n"
+                f"✍️ <b>Enter The Code Below (e.g. <code>12345</code> or <code>1 2 3 4 5</code>) :</b></blockquote>"
             )
     elif isinstance(code_type, (types.auth.SentCodeTypeCall, types.auth.SentCodeTypeFlashCall, types.auth.SentCodeTypeMissedCall)):
         return (
             f"<blockquote><b>» 📞 Verification Phone Call!</b>\n\n"
             f"Telegram is calling <code>{phone}</code> to dictate your login code.\n\n"
-            f"✍️ <b>Enter The 5-Digit Code Below (e.g. <code>1 2 3 4 5</code>) :</b></blockquote>"
+            f"✍️ <b>Enter The Code Below (spaces are optional) :</b></blockquote>"
         )
     elif isinstance(code_type, types.auth.SentCodeTypeEmailCode):
         pattern = getattr(code_type, "email_pattern", "your email")
@@ -268,7 +270,7 @@ def format_otp_sent_message(phone: str, sent_code, lang: str = "en") -> str:
             f"<blockquote><b>» 📩 Verification Code Sent!</b>\n\n"
             f"A verification code has been sent for <code>{phone}</code>.\n"
             f"⚠️ <i>Please check both your <b>Telegram App</b> (Official 'Telegram' notification chat) and SMS.</i>\n\n"
-            f"✍️ <b>Enter The 5-Digit Code Below (e.g. <code>1 2 3 4 5</code>) :</b></blockquote>"
+            f"✍️ <b>Enter The Code Below (spaces are optional) :</b></blockquote>"
         )
 
 
@@ -1089,14 +1091,47 @@ def register_handlers(client):
 
         state["qr_msg"] = qr_msg
 
-        async def _wait_for_qr():
-            nonlocal qr_login
+        async def _refresh_qr_image() -> bool:
+            """Recreates the QR token and updates the message image in place."""
+            nonlocal qr_msg
             try:
-                for attempt in range(3):
+                await qr_login.recreate()
+                fresh_buf = _build_qr_image_bytes(qr_login.url)
+                try:
+                    await qr_msg.edit(
+                        file=fresh_buf,
+                        text=qr_caption,
+                        buttons=qr_buttons,
+                        parse_mode="html",
+                    )
+                except Exception as edit_err:
+                    # The message may have been deleted; still try to send a fresh image.
+                    logger.debug(f"QR message edit failed ({edit_err}); sending a new one.")
+                    qr_msg = await client.send_file(
+                        event.chat_id,
+                        fresh_buf,
+                        caption=qr_caption,
+                        buttons=qr_buttons,
+                        parse_mode="html",
+                    )
+                    state["qr_msg"] = qr_msg
+                return True
+            except Exception as ref_err:
+                logger.warning(f"QR refresh failed for user {user_id}: {ref_err}")
+                return False
+
+        async def _wait_for_qr():
+            # Keep the QR usable indefinitely (up to a 10-minute safety cap) by
+            # auto-refreshing the token before/after Telegram expires it (~30s).
+            deadline = time.time() + 600.0
+            try:
+                while time.time() < deadline:
                     if _login_states.get(user_id) is not state:
                         return
                     try:
-                        await qr_login.wait(timeout=30)
+                        # Telethon waits until the token's real expiry, then
+                        # raises TimeoutError - we immediately roll to a new one.
+                        await qr_login.wait()
                         # Scan succeeded!
                         if _login_states.get(user_id) is not state:
                             return
@@ -1114,47 +1149,59 @@ def register_handlers(client):
                         if _login_states.get(user_id) is not state:
                             return
                         state["step"] = "WAITING_FOR_2FA"
+                        state["login_method"] = "qr"
                         try:
                             await qr_msg.delete()
                         except Exception:
                             pass
                         buttons = [[utils.styled_button("🔙 Cancel", "cancel_login", style="danger")]]
-                        await client.send_message(
-                            event.chat_id,
-                            utils.get_text("login_2fa_prompt", lang),
-                            buttons=buttons,
-                            parse_mode="html",
-                        )
+                        try:
+                            await client.send_message(
+                                event.chat_id,
+                                utils.get_text("login_2fa_prompt", lang),
+                                buttons=buttons,
+                                parse_mode="html",
+                            )
+                        except Exception as prompt_err:
+                            logger.error(f"Could not send QR 2FA prompt: {prompt_err}")
+                            await event.respond(
+                                utils.get_text("login_2fa_prompt", lang),
+                                buttons=buttons,
+                                parse_mode="html",
+                            )
                         return
-                    except asyncio.TimeoutError:
+                    except (asyncio.TimeoutError, TimeoutError):
                         if _login_states.get(user_id) is not state:
                             return
-                        if attempt < 2:
-                            try:
-                                await qr_login.recreate()
-                                fresh_buf = _build_qr_image_bytes(qr_login.url)
-                                await qr_msg.edit(
-                                    file=fresh_buf,
-                                    text=qr_caption,
-                                    buttons=qr_buttons,
-                                    parse_mode="html",
-                                )
-                            except Exception as ref_err:
-                                logger.debug(f"QR refresh warning: {ref_err}")
-                                break
-                        else:
-                            try:
-                                await qr_msg.edit(
-                                    text=(
-                                        "<blockquote><b>» ⚠️ QR Code Expired</b>\n\n"
-                                        "Tap <b>🔄 Refresh QR</b> below to generate a fresh QR code.</blockquote>"
-                                    ),
-                                    buttons=qr_buttons,
-                                    parse_mode="html",
-                                )
-                            except Exception:
-                                pass
-                            return
+                        # Token expired while waiting: silently roll over to a new one.
+                        if not await _refresh_qr_image():
+                            await asyncio.sleep(1.0)
+                        continue
+                    except Exception as qr_step_err:
+                        # Telethon raises an RPC error when the token is already
+                        # expired/scanned elsewhere - just refresh and retry.
+                        err_text = str(qr_step_err).lower()
+                        if "expired" in err_text or "token" in err_text or "timeout" in err_text:
+                            if _login_states.get(user_id) is not state:
+                                return
+                            if not await _refresh_qr_image():
+                                await asyncio.sleep(1.0)
+                            continue
+                        raise
+
+                # Safety cap reached - offer one more manual refresh instead of dying silently.
+                if _login_states.get(user_id) is state:
+                    try:
+                        await qr_msg.edit(
+                            text=(
+                                "<blockquote><b>» ⏳ QR Session Timed Out</b>\n\n"
+                                "Tap <b>🔄 Refresh QR</b> below to generate a fresh QR code.</blockquote>"
+                            ),
+                            buttons=qr_buttons,
+                            parse_mode="html",
+                        )
+                    except Exception:
+                        pass
             except asyncio.CancelledError:
                 return
             except Exception as qr_err:
@@ -1858,13 +1905,17 @@ def register_handlers(client):
                 
         # ------------------ STEP 2: OTP input ------------------
         elif step == "WAITING_FOR_OTP":
-            digits = "".join(c for c in event.text if c.isdigit())
-            if len(digits) == 5:
+            raw_otp_text = (event.text or "").strip()
+            digits = "".join(c for c in raw_otp_text if c.isdigit())
+            # Telegram codes are usually 5 digits but can be 4-6 (and some
+            # regions/delivery types vary). Prefer a 4-8 digit run so pasted
+            # messages such as "Telegram code: 12345" still work.
+            if 4 <= len(digits) <= 8:
                 otp_input = digits
             else:
-                otp_input = event.text.strip().replace(" ", "")
-                
-            if not otp_input.isdigit() or len(otp_input) != 5:
+                otp_input = raw_otp_text.replace(" ", "").replace("-", "")
+
+            if not otp_input.isdigit() or not (4 <= len(otp_input) <= 8):
                 buttons = [
                     [
                         utils.styled_button("🔄 Resend Otp", "resend_otp_action", style="primary"),
@@ -1892,6 +1943,32 @@ def register_handlers(client):
                 state["step"] = "WAITING_FOR_2FA"
                 buttons = [[utils.styled_button("🔙 Cancel", "cancel_login", style="danger")]]
                 await event.reply(utils.get_text("login_2fa_prompt", lang), buttons=buttons)
+            except (PhoneCodeEmptyError, PhoneCodeHashEmptyError) as code_state_err:
+                # The code was empty or the phone_code_hash was lost/expired.
+                # Force a clean resend instead of leaving the user stuck.
+                logger.warning(f"OTP state error for {phone}: {type(code_state_err).__name__}")
+                try:
+                    if hasattr(temp_client, "_phone_code_hash"):
+                        temp_client._phone_code_hash.pop(phone, None)
+                except Exception:
+                    pass
+                state["phone_code_hash"] = None
+                state["step"] = "WAITING_FOR_OTP"
+                buttons = [
+                    [
+                        utils.styled_button("🔄 Resend Otp", "resend_otp_action", style="primary"),
+                        utils.styled_button("🔙 Cancel", "cancel_login", style="danger")
+                    ]
+                ]
+                empty_text = (
+                    "<blockquote><b>» ⚠️ सत्यापन सत्र समाप्त हो गया</b>\n\n"
+                    "कृपया नया कोड प्राप्त करने के लिए <b>🔄 Resend Otp</b> पर टैप करें।</blockquote>"
+                    if lang == "hi"
+                    else
+                    "<blockquote><b>» ⚠️ Verification Session Expired</b>\n\n"
+                    "Please tap <b>🔄 Resend Otp</b> to receive a fresh code, then enter it again.</blockquote>"
+                )
+                await event.reply(empty_text, buttons=buttons, parse_mode="html")
             except PhoneCodeInvalidError:
                 buttons = [
                     [
@@ -1901,13 +1978,13 @@ def register_handlers(client):
                 ]
                 inv_text = (
                     "<blockquote><b>» ❌ गलत सत्यापन कोड (Invalid OTP)</b>\n\n"
-                    "⚠️ आपके द्वारा दर्ज किया गया 5-अंकों का कोड गलत है।\n"
-                    "कृपया अपने <b>Telegram App</b> में भेजा गया कोड दोबारा जांचें और सही कोड दर्ज करें।</blockquote>"
+                    "⚠️ आपके द्वारा दर्ज किया गया कोड गलत है।\n"
+                    "कृपया अपने <b>Telegram App</b> में भेजा गया कोड दोबारा जांचें और सही कोड दर्ज करें (स्पेस के साथ या बिना)।</blockquote>"
                     if lang == "hi"
                     else
                     "<blockquote><b>» ❌ Invalid Verification Code</b>\n\n"
-                    "⚠️ The 5-digit code you entered is incorrect.\n"
-                    "Please check the official <b>'Telegram'</b> chat in your Telegram app and try again.</blockquote>"
+                    "⚠️ The code you entered is incorrect.\n"
+                    "Please check the official <b>'Telegram'</b> chat in your Telegram app and try again (spaces optional).</blockquote>"
                 )
                 await event.reply(inv_text, buttons=buttons, parse_mode="html")
             except PhoneCodeExpiredError:
@@ -1954,17 +2031,33 @@ def register_handlers(client):
                 
         # ------------------ STEP 3: 2FA Password input ------------------
         elif step == "WAITING_FOR_2FA":
-            password = event.text.strip()
+            password = (event.text or "").strip()
+            if not password:
+                await event.reply(utils.get_text("login_2fa_prompt", lang), buttons=[[utils.styled_button("🔙 Cancel", "cancel_login", style="danger")]])
+                return
             state["two_step_password"] = password
             temp_client = state.get("client")
             if not temp_client:
                 await event.reply("<blockquote><b>» ⚠️ Session Error</b>\n\nPlease Try Logging In Again.</blockquote>")
                 await clean_login_state(user_id)
                 return
-            
+
             try:
+                if not temp_client.is_connected():
+                    await temp_client.connect()
                 await temp_client.sign_in(password=password)
                 await complete_login(client, event, user_id, state)
+            except PasswordHashInvalidError:
+                buttons = [[utils.styled_button("❌ Cancel", "cancel_login", style="danger")]]
+                wrong_text = (
+                    "<blockquote><b>» ❌ गलत 2FA पासवर्ड</b>\n\n"
+                    "कृपया अपना सही टू-स्टेप वेरिफिकेशन पासवर्ड दोबारा दर्ज करें।</blockquote>"
+                    if lang == "hi"
+                    else
+                    "<blockquote><b>» ❌ Wrong 2FA Password</b>\n\n"
+                    "Please type the correct Two-Step Verification password again.</blockquote>"
+                )
+                await event.reply(wrong_text, buttons=buttons, parse_mode="html")
             except Exception as e:
                 logger.error(f"2FA sign in failed: {e}")
                 utils.report_error("add_bot.2fa", e)
@@ -2031,7 +2124,10 @@ async def complete_login(bot_client, event, user_id: int, state: dict):
 
         # Disconnect temporary client so userbot_manager can start it cleanly
         await temp_client.disconnect()
-        await asyncio.sleep(1.0)
+        # The session was already written to a standalone SQLite file, so the
+        # temporary StringSession client no longer holds it. A tiny yield is
+        # enough to let Telethon flush its internal state - no full second wait.
+        await asyncio.sleep(0.15)
         
         # Save session in database
         session_id = phone
@@ -2051,8 +2147,13 @@ async def complete_login(bot_client, event, user_id: int, state: dict):
             
         database.save_session(sess_record)
         
-        # Start userbot using manager
+        # Start userbot using manager (retry once if the session file was still settling)
         started = await userbot_manager.start_userbot(session_id)
+        if not started:
+            await asyncio.sleep(0.6)
+            started = await userbot_manager.start_userbot(session_id)
+        if not started:
+            logger.warning(f"Userbot {session_id} could not be auto-started after login; user can start it from the dashboard.")
         
         # Notify user with a button to open Dashboard
         success_text = utils.get_text("login_success", lang, name=name, username=username)

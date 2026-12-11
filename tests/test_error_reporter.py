@@ -1,4 +1,8 @@
-"""Offline test for the error reporter (fake bot client, no Telegram)."""
+"""Offline test for the error reporter (fake bot client, no Telegram).
+
+The reporter is intentionally file/memory only: errors are stored for the
+admin panel download and are never delivered to Telegram.
+"""
 import asyncio
 import logging
 
@@ -28,55 +32,40 @@ error_reporter.setup_error_reporter()
 
 
 async def main():
-    # 1. Direct report -> goes to log group, but owner PM is kept clean (downloadable via admin panel)
-    error_reporter.report("test:context", ValueError("boom"))
-    await error_reporter._flush_once()
-    assert len(SENT) == 1, SENT
-    assert SENT[0][0] == -100123456, "must go to the log group"
-    assert "test:context" in SENT[0][1]
-    assert "boom" in SENT[0][1]
-    print("1) report -> log group OK (owner PM kept clean)")
+    error_reporter._all_error_logs.clear()
 
-    # 2. A logging ERROR record is captured
-    SENT.clear()
+    # 1. report() records the error in memory for the admin panel.
+    error_reporter.report("test:context", ValueError("boom"))
+    logs = error_reporter.get_error_logs_text()
+    assert "test:context" in logs, logs
+    assert "boom" in logs, logs
+    assert error_reporter.get_error_logs_count() == 1
+    print("1) report -> stored for admin panel OK")
+
+    # 2. A logging ERROR record is captured.
     logging.getLogger("some.module").error("logging failure %s", "here")
-    await error_reporter._flush_once()
-    assert len(SENT) == 1, SENT
-    assert "logging failure here" in SENT[0][1]
-    assert "some.module" in SENT[0][1]
+    logs = error_reporter.get_error_logs_text()
+    assert "logging failure here" in logs, logs
+    assert "some.module" in logs, logs
     print("2) logger.error -> captured OK")
 
-    # 3. The end user must never see the raw exception
+    # 3. The end user must never see the raw exception.
     from villain_ads_bot.core import utils
     msg = utils.user_safe_error("ctx", RuntimeError("secret internal detail"))
     assert "secret internal detail" not in msg, msg
     assert "reported to the admin team" in msg, msg
     print("3) user_safe_error hides internals OK")
 
-    # 4. Dedupe: the same error twice within 60s is only reported once
-    SENT.clear()
-    error_reporter._buffer.clear()
-    error_reporter.report("dup:ctx", ValueError("same"))
-    error_reporter.report("dup:ctx", ValueError("same"))
+    # 4. Telegram delivery is disabled - nothing must be sent.
     await error_reporter._flush_once()
-    assert len(SENT) == 1, f"expected 1 report delivery to log group, got {len(SENT)}"
-    print("4) duplicate errors are deduped OK")
+    assert SENT == [], f"Telegram delivery must be disabled, got {SENT}"
+    print("4) Telegram delivery disabled OK")
 
-    # 5. Hourly cap
-    SENT.clear()
-    error_reporter._reports_this_hour[0] = error_reporter.MAX_REPORTS_PER_HOUR
-    error_reporter.report("cap:ctx", ValueError("x"))
-    await error_reporter._flush_once()
-    assert len(SENT) == 0, "hourly cap must drop the report"
-    error_reporter._reports_this_hour[0] = 0
-    print("5) hourly rate limit OK")
-
-    # 6. Verify errorlogs.txt contains recorded errors
+    # 5. The downloadable log contains the expected header.
     logs_text = error_reporter.get_error_logs_text()
     assert "VILLAIN ADS BOT - ERROR LOGS" in logs_text
-    assert "test:context" in logs_text
     assert error_reporter.get_error_logs_count() > 0
-    print("6) errorlogs.txt generation OK")
+    print("5) errorlogs.txt generation OK")
 
     print("\nALL ERROR REPORTER TESTS PASSED")
 

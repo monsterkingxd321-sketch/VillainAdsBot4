@@ -867,6 +867,9 @@ def register_handlers(client):
                 utils.styled_button("\U0001f6d1 Leave Group", f"vc_leave_grp_{phone}", style="danger"),
             ],
             [
+                utils.styled_button("\U0001f6aa Leave All Groups", f"vc_leftallgrp_{phone}", style="danger"),
+            ],
+            [
                 utils.styled_button("\U0001f519 Back To Dashboard", f"select_bot_{phone}", style="primary")
             ],
         ]
@@ -984,7 +987,8 @@ def register_handlers(client):
         sec_group = (
             "• Join Group — join a group via an invite link\n"
             "• Join Multi Groups — join many groups (flood limits are handled automatically)\n"
-            "• Leave Group — leave a group / channel"
+            "• Leave Group — leave a group / channel\n"
+            "• Leave All Groups — leave every group this account is in"
         )
         text = (
             f"{ui.card(utils.get_text('vc_menu_title', lang), 'Voice chat, groups & music management', 'Every action of your userbot in one place', '🎙️')}\n\n"
@@ -1009,6 +1013,9 @@ def register_handlers(client):
             [
                 utils.styled_button("🔗 Join Groups", f"grp_join_opts_{phone}", style="primary"),
                 utils.styled_button("🚪 Leave Group", f"vc_leave_grp_{phone}", style="danger")
+            ],
+            [
+                utils.styled_button("🚪 Leave All Groups", f"vc_leftallgrp_{phone}", style="danger")
             ],
             # ── SECTION 3 : VC PLAYING ──
             [
@@ -1195,7 +1202,8 @@ def register_handlers(client):
         all_vc_playing = "• Play Song — stream on all running userbots at once"
         all_group = (
             "• Join Group / Join Multi Groups — every userbot joins (flood limits are handled automatically)\n"
-            "• Leave Group — every userbot leaves"
+            "• Leave Group — every userbot leaves\n"
+            "• Leave All Groups — every userbot leaves all of its groups"
         )
         text = (
             f"{ui.card(header_vc, 'Bulk voice chat, groups & music management', 'Control every userbot at once', '🎙️')}\n\n"
@@ -1220,6 +1228,9 @@ def register_handlers(client):
             [
                 utils.styled_button("🔗 Join Groups (All)", "all_slots_grp_join_opts", style="primary"),
                 utils.styled_button("🚪 Leave Group (All)", "all_slots_vc_leave_grp", style="danger")
+            ],
+            [
+                utils.styled_button("🚪 Leave All Groups (All)", "all_slots_leftallgrp", style="danger")
             ],
             # ── SECTION 3 : VC PLAYING ──
             [
@@ -1361,6 +1372,9 @@ def register_handlers(client):
             [
                 utils.styled_button("🔗 Join Single Group", "all_slots_vc_join_grp", style="primary"),
                 utils.styled_button("📚 Join Multiple Groups", "all_slots_vc_join_multi_grp", style="primary")
+            ],
+            [
+                utils.styled_button("🚪 Leave All Groups (All)", "all_slots_leftallgrp", style="danger")
             ],
             [
                 utils.styled_button("🔙 Back To VC Menu", "all_slots_vc_menu", style="primary")
@@ -2022,6 +2036,184 @@ def register_handlers(client):
             f"• <b>Vcs Left :</b> <b>{left_count}</b></blockquote>"
         )
         await show_bot_dashboard(event, phone, user_id, flash_message=flash_text)
+
+    @client.on(events.CallbackQuery(pattern=r"^vc_leftallgrp_yes_(.+)$"))
+    async def vc_leftallgrp_yes_callback(event):
+        try:
+            await event.answer("⏳ Leaving all groups...")
+        except Exception:
+            pass
+        phone = event.pattern_match.group(1).strip()
+        user_id = _admin_impersonation.get(event.sender_id, event.sender_id)
+        bot_obj = userbot_manager.find_running_bot(phone)
+        if not bot_obj:
+            await event.answer("⚠️ Userbot is not running.", alert=True)
+            return
+
+        progress_msg = await event.reply(
+            f"<blockquote><b>» ⏳ Leaving All Groups</b>\n\n"
+            f"Account : <code>{phone}</code>\n"
+            f"Please keep this chat open - this can take a while.</blockquote>",
+            parse_mode="html",
+        )
+        try:
+            left, failed, total = await bot_obj.leave_all_groups()
+        except Exception as e:
+            logger.error(f"leave_all_groups failed for {phone}: {e}")
+            utils.report_error(f"my_bots.leave_all_groups:{phone}", e)
+            left, failed, total = 0, 0, 0
+
+        try:
+            await progress_msg.delete()
+        except Exception:
+            pass
+
+        flash = (
+            f"<blockquote><b>» 🚪 Leave All Groups Completed</b>\n\n"
+            f"• <b>Total Groups Found :</b> <b>{total}</b>\n"
+            f"• <b>Successfully Left :</b> <b>{left}</b>\n"
+            f"• <b>Failed / Skipped :</b> <b>{failed}</b></blockquote>"
+        )
+        await show_bot_dashboard(event, phone, user_id, flash_message=flash)
+
+    @client.on(events.CallbackQuery(pattern=r"^vc_leftallgrp_(?!yes_)(.+)$"))
+    async def vc_leftallgrp_callback(event):
+        try:
+            await event.answer()
+        except Exception:
+            pass
+        phone = event.pattern_match.group(1).strip()
+        bot_obj = userbot_manager.find_running_bot(phone)
+        if not bot_obj:
+            await event.answer("⚠️ Userbot is not running.", alert=True)
+            return
+
+        count_line = ""
+        try:
+            groups = await asyncio.wait_for(bot_obj.get_groups(force_refresh=True), timeout=20.0)
+            count_line = f"\n\n📊 <b>Groups Detected :</b> <b>{len(groups)}</b>"
+        except Exception:
+            pass
+
+        text = (
+            f"<blockquote><b>» 🚪 Leave All Groups ?</b>\n\n"
+            f"Account : <code>{phone}</code>{count_line}\n\n"
+            f"⚠️ <b>This will make the account leave EVERY group / supergroup it is currently in.</b>\n"
+            f"Broadcast channels are not affected. This action cannot be undone automatically.</blockquote>"
+        )
+        buttons = [
+            [utils.styled_button("✅ Yes, Leave All Groups", f"vc_leftallgrp_yes_{phone}", style="danger")],
+            [utils.styled_button("🔙 Cancel", f"vc_menu_{phone}", style="primary")],
+        ]
+        try:
+            await event.edit(text, buttons=buttons, parse_mode="html")
+        except Exception:
+            await event.respond(text, buttons=buttons, parse_mode="html")
+
+    @client.on(events.CallbackQuery(pattern="^all_slots_leftallgrp_yes$"))
+    async def all_slots_leftallgrp_yes_callback(event):
+        try:
+            await event.answer("⏳ Leaving all groups on every userbot...")
+        except Exception:
+            pass
+        user_id = _admin_impersonation.get(event.sender_id, event.sender_id)
+        sessions = get_effective_sessions(event.sender_id)
+        if not sessions:
+            await event.answer("⚠️ No slots found.", alert=True)
+            return
+
+        progress_msg = await event.reply(
+            f"<blockquote><b>» ⏳ Leaving All Groups On {len(sessions)} Userbot(s)</b>\n\n"
+            f"This can take several minutes. Please wait...</blockquote>",
+            parse_mode="html",
+        )
+
+        def _ident(s):
+            return s.get("phone") or s.get("session_id")
+
+        async def _leave_all_one(s):
+            p = _ident(s)
+            if not p:
+                return None
+            try:
+                if not userbot_manager.is_bot_running(p):
+                    await asyncio.wait_for(userbot_manager.start_userbot(p, user_id), timeout=15.0)
+                bot = userbot_manager.find_running_bot(p)
+                if not bot:
+                    return (p, 0, 0, 0, "not running")
+                left, failed, total = await asyncio.wait_for(
+                    bot.leave_all_groups(), timeout=300.0
+                )
+                return (p, left, failed, total, "")
+            except Exception as exc:
+                logger.warning(f"all_slots_leftallgrp failed for {p}: {exc}")
+                return (p, 0, 0, 0, type(exc).__name__)
+
+        results = await asyncio.gather(
+            *[_leave_all_one(s) for s in sessions], return_exceptions=True
+        )
+
+        total_left = 0
+        total_failed = 0
+        total_groups = 0
+        processed = 0
+        errors = 0
+        for r in results:
+            if not isinstance(r, tuple) or len(r) != 5:
+                errors += 1
+                continue
+            _p, left, failed, total, err = r
+            processed += 1
+            total_left += int(left or 0)
+            total_failed += int(failed or 0)
+            total_groups += int(total or 0)
+            if err:
+                errors += 1
+
+        try:
+            await progress_msg.delete()
+        except Exception:
+            pass
+
+        flash = (
+            f"<blockquote><b>» 🚪 All Slots : Leave All Groups</b>\n\n"
+            f"• <b>Userbots Processed :</b> <b>{processed} / {len(sessions)}</b>\n"
+            f"• <b>Total Groups Found :</b> <b>{total_groups}</b>\n"
+            f"• <b>Successfully Left :</b> <b>{total_left}</b>\n"
+            f"• <b>Failed / Skipped :</b> <b>{total_failed}</b>"
+            + (f"\n• <b>Bot Errors :</b> <b>{errors}</b>" if errors else "")
+            + "</blockquote>"
+        )
+        await show_all_slots_dashboard(
+            event, user_id, flash_message=flash,
+            fetch_all=is_system_all_mode(event.sender_id)
+        )
+
+    @client.on(events.CallbackQuery(pattern="^all_slots_leftallgrp$"))
+    async def all_slots_leftallgrp_callback(event):
+        try:
+            await event.answer()
+        except Exception:
+            pass
+        sessions = get_effective_sessions(event.sender_id)
+        if not sessions:
+            await event.answer("⚠️ No slots found.", alert=True)
+            return
+
+        text = (
+            f"<blockquote><b>» 🚪 Leave All Groups (All Userbots) ?</b>\n\n"
+            f"• <b>Userbots :</b> <b>{len(sessions)}</b>\n\n"
+            f"⚠️ <b>Every userbot will leave EVERY group / supergroup it is currently in.</b>\n"
+            f"Broadcast channels are not affected. This can take a long time and cannot be undone automatically.</blockquote>"
+        )
+        buttons = [
+            [utils.styled_button("✅ Yes, Leave All Groups On All", "all_slots_leftallgrp_yes", style="danger")],
+            [utils.styled_button("🔙 Cancel", "all_slots_vc_menu", style="primary")],
+        ]
+        try:
+            await event.edit(text, buttons=buttons, parse_mode="html")
+        except Exception:
+            await event.respond(text, buttons=buttons, parse_mode="html")
 
     @client.on(events.CallbackQuery(pattern=r"^vc_leave_(?!all_|grp_)(.+)$"))
     async def vc_leave_callback(event):

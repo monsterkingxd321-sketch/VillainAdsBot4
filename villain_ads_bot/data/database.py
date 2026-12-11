@@ -14,6 +14,23 @@ from villain_ads_bot import config
 logger = logging.getLogger(__name__)
 
 
+def flush_pending_writes(timeout: float = 10.0) -> bool:
+    """
+    Blocks until every queued session / group-settings write is applied.
+
+    Session writes are submitted to a single ordered worker, so queueing a
+    no-op behind them is a reliable barrier. Useful for tests and orderly
+    shutdown. Never call this from inside the asyncio event loop without
+    offloading it to a thread.
+    """
+    try:
+        _db_write_executor.submit(lambda: None).result(timeout=timeout)
+        return True
+    except Exception as e:
+        logger.warning(f"Could not flush pending DB writes: {e}")
+        return False
+
+
 def _copy_doc(doc):
     """Returns a copy of a Mongo document (nested dicts/lists are copied too)."""
     if doc is None:
@@ -98,6 +115,12 @@ def db_init():
         except Exception as idx_err:
             logger.warning(f"Could not create unique index on force_channels.channel_id: {idx_err}")
             _db.force_channels.create_index("channel_id")
+
+        try:
+            _db.group_settings.create_index("chat_id", unique=True)
+        except Exception as idx_err:
+            logger.warning(f"Could not create unique index on group_settings.chat_id: {idx_err}")
+            _db.group_settings.create_index("chat_id")
             
         logger.info("Database indexes checked/created successfully.")
         
@@ -806,6 +829,92 @@ def save_global_settings(settings_data: Dict[str, Any]):
     # Save in background
     if _db is not None:
         _db_executor.submit(lambda: _db.settings.replace_one({"id": "global"}, settings_data, upsert=True))
+
+# ==================== Per-Group Settings CRUD ====================
+DEFAULT_GROUP_SETTINGS: Dict[str, Any] = {
+    "auto_delete_minutes": 0,
+    "join_req_notify": True,
+    "join_req_dm": True,
+    "join_req_auto_approve": False,
+    "join_req_dm_text": None,
+    "anti_link": False,
+    "anti_flood": False,
+    "welcome_enabled": False,
+    "warns": {},
+}
+
+# {chat_id: (expiry_timestamp, settings_dict)}
+_group_settings_cache: Dict[int, tuple] = {}
+
+
+def _normalize_group_chat_id(chat_id) -> Any:
+    try:
+        return int(chat_id)
+    except (TypeError, ValueError):
+        return chat_id
+
+
+def get_group_settings(chat_id) -> Dict[str, Any]:
+    """Returns the stored settings for a group, backfilled with defaults."""
+    cid = _normalize_group_chat_id(chat_id)
+    now = time.time()
+    cached = _group_settings_cache.get(cid)
+    if cached and now < cached[0]:
+        return _copy_doc(cached[1]) or dict(DEFAULT_GROUP_SETTINGS)
+
+    if _db is None:
+        doc = dict(DEFAULT_GROUP_SETTINGS)
+        doc["chat_id"] = cid
+        return doc
+
+    try:
+        doc = _db.group_settings.find_one({"chat_id": cid})
+        if not doc:
+            doc = dict(DEFAULT_GROUP_SETTINGS)
+            doc["chat_id"] = cid
+            try:
+                _db.group_settings.insert_one(doc)
+            except Exception:
+                # Another process may have inserted it concurrently.
+                doc = _db.group_settings.find_one({"chat_id": cid}) or doc
+        else:
+            changed = False
+            for k, v in DEFAULT_GROUP_SETTINGS.items():
+                if k not in doc:
+                    doc[k] = _copy_doc(v)
+                    changed = True
+            if changed:
+                _db.group_settings.replace_one({"chat_id": cid}, doc, upsert=True)
+        clean = _copy_doc(doc) or dict(DEFAULT_GROUP_SETTINGS)
+        _group_settings_cache[cid] = (now + 30.0, _copy_doc(clean))
+        return clean
+    except Exception as e:
+        logger.warning(f"Could not load group settings for {cid}: {e}")
+        doc = dict(DEFAULT_GROUP_SETTINGS)
+        doc["chat_id"] = cid
+        return doc
+
+
+def save_group_settings(chat_id, settings_data: Dict[str, Any]):
+    """Persists per-group settings in MongoDB and refreshes the cache."""
+    cid = _normalize_group_chat_id(chat_id)
+    settings_data = _copy_doc(settings_data) or {}
+    settings_data["chat_id"] = cid
+    _group_settings_cache[cid] = (time.time() + 30.0, _copy_doc(settings_data))
+    if _db is not None:
+        # Ordered single-worker executor: rapid setting toggles are written
+        # to MongoDB in the same order the user tapped them.
+        _db_write_executor.submit(
+            lambda: _db.group_settings.replace_one({"chat_id": cid}, settings_data, upsert=True)
+        )
+
+
+def delete_group_settings(chat_id):
+    cid = _normalize_group_chat_id(chat_id)
+    _group_settings_cache.pop(cid, None)
+    if _db is not None:
+        _db_write_executor.submit(lambda: _db.group_settings.delete_one({"chat_id": cid}))
+
 
 # ==================== Force Channels CRUD ====================
 def get_force_channels() -> List[Dict[str, Any]]:

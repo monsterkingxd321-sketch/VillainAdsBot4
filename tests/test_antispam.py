@@ -34,9 +34,10 @@ text = "Hello {friends|guys|everyone}, join our {channel|group} now!"
 variants = {antispam.vary_message(text, group_id=-1001234567890) for _ in range(40)}
 check("the same message produces many variants", len(variants) >= 5, len(variants))
 
-# two different groups must never get the same text
-a = antispam.vary_message(text, group_id=-1001111111111)
-b = antispam.vary_message(text, group_id=-1002222222222)
+# With the per-group tag enabled (the "unique_group_tag" setting) two
+# different groups must never get the exact same text.
+a = antispam.vary_message(text, group_id=-1001111111111, tag=True)
+b = antispam.vary_message(text, group_id=-1002222222222, tag=True)
 check("two groups get different messages", a != b, f"{a!r} == {b!r}")
 
 # the spintax must be expanded

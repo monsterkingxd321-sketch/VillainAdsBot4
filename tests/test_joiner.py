@@ -2,6 +2,13 @@
 import asyncio
 import sys
 
+# Keep emoji output safe on legacy Windows consoles.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 from villain_ads_bot.core import joiner
 
 # ── Fake Telethon client that raises a FloodWait once ───────────────────
@@ -18,18 +25,20 @@ class FakeClient:
     """Fake client - the join function is monkeypatched below."""
 
 
-async def fake_join(client, link):
+async def fake_join_detailed(client, link, extract_addlist=False):
+    """Matches the (ok, reason) contract of join_channel_detailed."""
     STATE["calls"] += 1
     if link == "flood" and not STATE["flooded"]:
         STATE["flooded"] = True
         raise FloodWaitError(3)
     STATE["joined"].append(link)
-    return True
+    return True, None
 
 
 import villain_ads_bot.services.userbot as ub
 
-ub.join_channel_single = fake_join
+# join_many imports join_channel_detailed from this module at call time.
+ub.join_channel_detailed = fake_join_detailed
 
 
 async def main():

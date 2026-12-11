@@ -16,6 +16,12 @@ from villain_ads_bot.core import pricing
 
 database.db_init()
 
+# Remove leftovers from an interrupted earlier run, then wait for any queued
+# writes so they cannot re-create a test session after our cleanup.
+database.flush_pending_writes()
+if database._db is not None:
+    database._db.sessions.delete_many({"session_id": {"$regex": "^PROXY-TEST-"}})
+
 FAILED = []
 
 
@@ -133,6 +139,7 @@ ok, msg = proxy_tool.set_session_proxy(test_sid, "")
 check("the proxy can be removed", ok is True, msg)
 check("the proxy is really gone", proxy_tool.get_session_proxy(test_sid) is None)
 
+database.flush_pending_writes()
 database._db.sessions.delete_many({"session_id": test_sid})
 
 print()
