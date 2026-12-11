@@ -1665,6 +1665,7 @@ def register_handlers(client):
                     target_user = database.get_user(target_uid)
                     if target_user:
                         target_user["allowed_slots"] = target_user.get("allowed_slots", 0) + slots_to_gift
+                        database.save_user(target_user)
                         audit("user.gift_slots", str(target_uid), f"+{slots_to_gift} slots", user_id)
                         await event.reply(
                             utils.format_html_message(

@@ -664,6 +664,11 @@ async def get_peer_from_link(client: TelegramClient, link: str):
                     return invite_info.chat
         except UserAlreadyParticipantError:
             pass
+        except (InviteHashExpiredError, InviteHashInvalidError) as e_chk:
+            # Dead invite (expired/invalid). There is nothing to join, so stop
+            # here instead of retrying and spamming warnings on every resolve.
+            logger.debug(f"Invite link unusable for hash {hash_val}: {e_chk}")
+            return None
         except Exception as e_chk:
             logger.warning(f"CheckChatInviteRequest error for hash {hash_val}: {e_chk}")
 
@@ -679,6 +684,9 @@ async def get_peer_from_link(client: TelegramClient, link: str):
             logger.info(f"User is already a participant of {hash_val}")
         except InviteRequestSentError:
             logger.info(f"Join request sent for {hash_val}")
+        except (InviteHashExpiredError, InviteHashInvalidError) as e_imp:
+            logger.debug(f"Invite link unusable for hash {hash_val}: {e_imp}")
+            return None
         except Exception as e_imp:
             logger.warning(f"ImportChatInviteRequest error for hash {hash_val}: {e_imp}")
 
