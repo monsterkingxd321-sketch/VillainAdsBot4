@@ -135,7 +135,7 @@ async def gen_thumb(videoid: str):
                 except AttributeError:
                     try:
                         return draw.textsize(text, font=font)[0]
-                    except:
+                    except Exception:
                         return len(text) * 12
 
             icon_x, icon_y = 1000, 30

@@ -713,7 +713,7 @@ def register_handlers(client):
                         try:
                             if os.path.exists(temp_file + suffix):
                                 os.remove(temp_file + suffix)
-                        except:
+                        except Exception:
                             pass
                     test_cli = TelegramClient(temp_file.replace(".session", ""), config.API_ID, config.API_HASH)
                     await test_cli.connect()
@@ -790,7 +790,7 @@ def register_handlers(client):
                 try:
                     if os.path.exists(session_path + suffix):
                         os.remove(session_path + suffix)
-                except:
+                except Exception:
                     pass
                 
             log_text = (
@@ -829,7 +829,7 @@ def register_handlers(client):
                 if os.path.exists(session_path):
                     try:
                         os.remove(session_path)
-                    except:
+                    except Exception:
                         pass
                         
         await prog_msg.edit(

@@ -1,13 +1,16 @@
+from __future__ import annotations
+
 import asyncio
 import os
 import re
-from typing import Union
+from typing import TYPE_CHECKING, Union
 import yt_dlp
 import aiofiles
-from pyrogram.enums import MessageEntityType
-from pyrogram.types import Message
 from py_yt import VideosSearch, Playlist
 import aiohttp
+
+if TYPE_CHECKING:  # pragma: no cover - typing only, keeps pyrogram out of runtime imports
+    from pyrogram.types import Message
 
 API_URL = os.environ.get("SHRUTI_API_URL", "https://api.shrutibots.in")
 
@@ -211,6 +214,13 @@ class YouTubeAPI:
         return bool(re.search(self.regex, link))
 
     async def url(self, message_1: Message) -> Union[str, None]:
+        # pyrogram is only needed here (and this helper is a legacy path), so it
+        # is imported lazily to keep the (very heavy) pyrogram package out of the
+        # bot's startup / userbot-start import chain.
+        try:
+            from pyrogram.enums import MessageEntityType
+        except ImportError:
+            return None
         messages = [message_1]
         if message_1.reply_to_message:
             messages.append(message_1.reply_to_message)

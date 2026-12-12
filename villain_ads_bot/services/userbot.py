@@ -110,12 +110,6 @@ import re
 from typing import Union
 import yt_dlp
 try:
-    from pyrogram.enums import MessageEntityType
-    from pyrogram.types import Message
-except ImportError:
-    MessageEntityType = None
-    Message = None
-try:
     from youtubesearchpython import VideosSearch, Playlist
 except ImportError:  # pragma: no cover - optional legacy search backend
     VideosSearch = None
@@ -3092,7 +3086,7 @@ class UserBot:
                     try:
                         if os.path.exists(session_file + suffix):
                             os.remove(session_file + suffix)
-                    except:
+                    except Exception:
                         pass
                         
                 logger.info(f"Restored session file from MongoDB to {session_file}")
