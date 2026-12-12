@@ -266,7 +266,7 @@ def register_handlers(client):
             global_settings["branding_name_enabled"] = True
         database.save_global_settings(global_settings)
         from villain_ads_bot.services import userbot_manager
-        client.loop.create_task(userbot_manager.broadcast_branding_update())
+        asyncio.create_task(userbot_manager.broadcast_branding_update())
         await event.reply(f"✅ Name suffix updated to: <code>{arg}</code> and applied to all userbots!", parse_mode="html")
 
     @client.on(events.NewMessage(pattern=r"^/brandbio(?:\s+(.*))?$"))
@@ -287,7 +287,7 @@ def register_handlers(client):
             global_settings["branding_bio_enabled"] = True
         database.save_global_settings(global_settings)
         from villain_ads_bot.services import userbot_manager
-        client.loop.create_task(userbot_manager.broadcast_branding_update())
+        asyncio.create_task(userbot_manager.broadcast_branding_update())
         await event.reply(f"✅ Bio suffix updated to: <code>{arg}</code> and applied to all userbots!", parse_mode="html")
 
     @client.on(events.CallbackQuery(pattern="^admin_gift_slots$"))
@@ -1708,7 +1708,7 @@ def register_handlers(client):
                     count += 1
                     try:
                         # Schedule message in background to not block the loop
-                        client.loop.create_task(client.send_message(u["user_id"], gift_broadcast_card, parse_mode="html"))
+                        asyncio.create_task(client.send_message(u["user_id"], gift_broadcast_card, parse_mode="html"))
                     except Exception:
                         pass
                 await event.reply(
@@ -2603,7 +2603,7 @@ def register_handlers(client):
                     
             if action in ("WAITING_FOR_SET_BU", "WAITING_FOR_BRAND_NAME_TXT", "WAITING_FOR_BRAND_BIO_TXT", "WAITING_FOR_BRAND_USERNAME_TXT"):
                 from villain_ads_bot.services import userbot_manager
-                client.loop.create_task(userbot_manager.broadcast_branding_update())
+                asyncio.create_task(userbot_manager.broadcast_branding_update())
 
             if action == "WAITING_FOR_SET_LG":
                 lg_test_success = False
@@ -2855,7 +2855,7 @@ def register_handlers(client):
         database.save_global_settings(global_settings)
         
         from villain_ads_bot.services import userbot_manager
-        client.loop.create_task(userbot_manager.broadcast_branding_update())
+        asyncio.create_task(userbot_manager.broadcast_branding_update())
         
         await show_branding_settings(event, user_id)
 
@@ -3131,7 +3131,7 @@ def register_handlers(client):
 
         status = await event.reply("\U0001f504 <b>Copying the proxies...</b>", parse_mode="html")
         try:
-            result = await proxy_mirror.mirror_once(client)
+            result = await proxy_mirror.mirror_once(client, force=True)
         except Exception as e:
             result = {"ok": False, "mirrored": 0, "proxies": 0, "error": str(e)}
 
@@ -3221,7 +3221,7 @@ def register_handlers(client):
             return
         status = await event.respond("\U0001f504 <b>Copying the proxies...</b>", parse_mode="html")
         try:
-            result = await proxy_mirror.mirror_once(client)
+            result = await proxy_mirror.mirror_once(client, force=True)
         except Exception as e:
             result = {"ok": False, "mirrored": 0, "proxies": 0, "error": str(e)}
         if not result.get("ok"):
@@ -4089,14 +4089,12 @@ def register_handlers(client):
             await event.answer("❌ Access denied.", alert=True)
             return
 
-        await event.answer()
         global_settings = database.get_global_settings()
         current = global_settings.get("branding_lock", True)
         global_settings["branding_lock"] = not current
         database.save_global_settings(global_settings)
 
-        import userbot_manager
-        client.loop.create_task(userbot_manager.broadcast_branding_update())
+        asyncio.create_task(userbot_manager.broadcast_branding_update())
 
         state = "ON" if not current else "OFF"
         await event.answer(f"🔒 Branding lock turned {state}.", alert=True)

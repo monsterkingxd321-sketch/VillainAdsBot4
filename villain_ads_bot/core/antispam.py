@@ -185,8 +185,8 @@ def daily_budget(session_data: dict) -> int:
 
 
 def hourly_budget(session_data: dict) -> int:
-    return int((session_data or {}).get("settings", {}).get(
-        "hourly_budget", DEFAULT_HOURLY_BUDGET) or DEFAULT_HOURLY_BUDGET)
+    settings = (session_data or {}).get("settings") or {}
+    return int(settings.get("hourly_budget", DEFAULT_HOURLY_BUDGET) or DEFAULT_HOURLY_BUDGET)
 
 
 def used_today(session_data: dict) -> int:

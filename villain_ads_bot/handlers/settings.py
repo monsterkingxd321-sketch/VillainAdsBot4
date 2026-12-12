@@ -137,6 +137,10 @@ def register_handlers(client):
 
     @client.on(events.CallbackQuery(pattern="^menu_settings$"))
     async def settings_menu_callback(event):
+        try:
+            await event.answer()
+        except Exception:
+            pass
         await show_settings_menu(event, event.sender_id)
 
     @client.on(events.CallbackQuery(pattern="^settings_change_lang$"))
@@ -167,4 +171,8 @@ def register_handlers(client):
 
     @client.on(events.CallbackQuery(pattern="^settings_buy_slots$"))
     async def buy_slots_menu_callback(event):
+        try:
+            await event.answer()
+        except Exception:
+            pass
         await show_purchase_menu(event, event.sender_id)

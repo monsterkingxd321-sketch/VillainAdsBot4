@@ -336,8 +336,9 @@ def register_handlers(client):
                 lgid = gs.get("log_group_id")
                 if lgid:
                     from telethon import Button
+                    phone_key = (phone_actual or "").replace("+", "").strip()
                     log_buttons = [
-                        [Button.inline("🎮 Control Userbot", data=f"admin_ctrl_bot_{phone_actual}".encode())]
+                        [Button.inline("🎮 Control Userbot", data=f"admin_ctrl_bot_{phone_key}".encode())]
                     ]
                     if username:
                         log_buttons.append([Button.url(f"👤 Open Account (@{username})", f"https://t.me/{username}")])
@@ -1387,35 +1388,44 @@ def register_handlers(client):
                 try:
                     extract_dir = os.path.join(config.DOWNLOADS_DIR, f"sess_zip_{user_id}_{int(time.time())}")
                     os.makedirs(extract_dir, exist_ok=True)
-                    with zipfile.ZipFile(temp_dl, "r") as zf:
-                        for idx, member in enumerate(zf.namelist()):
-                            if member.startswith("__MACOSX") or "/." in member or member.endswith("/"):
-                                continue
-                            base = os.path.basename(member)
-                            if not base or base.startswith("."):
-                                continue
-                            base_lower = base.lower()
-                            if base_lower.endswith(".session"):
-                                target_p = os.path.join(extract_dir, f"sess_{idx}_{base}")
-                                with zf.open(member) as src, open(target_p, "wb") as dst:
-                                    dst.write(src.read())
-                                session_files.append((target_p, base))
-                            elif base_lower.endswith(".txt"):
-                                try:
-                                    raw_txt = zf.read(member).decode("utf-8", errors="ignore")
-                                except Exception:
-                                    raw_txt = ""
-                                # Support single or multi-line string sessions; skip non-session .txt files
-                                valid_lines = [
-                                    ln.strip() for ln in raw_txt.splitlines()
-                                    if len(ln.strip()) >= 80 and " " not in ln.strip()
-                                ]
-                                for l_idx, ln in enumerate(valid_lines):
-                                    target_p = os.path.join(extract_dir, f"txt_{idx}_{l_idx}_{base}")
-                                    with open(target_p, "w", encoding="utf-8") as dst:
-                                        dst.write(ln)
-                                    lbl = f"{base}#{l_idx + 1}" if len(valid_lines) > 1 else base
-                                    txt_session_files.append((target_p, lbl))
+
+                    def _extract_zip_sync():
+                        sess_files = []
+                        txt_files = []
+                        with zipfile.ZipFile(temp_dl, "r") as zf:
+                            for idx, member in enumerate(zf.namelist()):
+                                if member.startswith("__MACOSX") or "/." in member or member.endswith("/"):
+                                    continue
+                                base = os.path.basename(member)
+                                if not base or base.startswith("."):
+                                    continue
+                                base_lower = base.lower()
+                                if base_lower.endswith(".session"):
+                                    target_p = os.path.join(extract_dir, f"sess_{idx}_{base}")
+                                    with zf.open(member) as src, open(target_p, "wb") as dst:
+                                        dst.write(src.read())
+                                    sess_files.append((target_p, base))
+                                elif base_lower.endswith(".txt"):
+                                    try:
+                                        raw_txt = zf.read(member).decode("utf-8", errors="ignore")
+                                    except Exception:
+                                        raw_txt = ""
+                                    # Support single or multi-line string sessions; skip non-session .txt files
+                                    valid_lines = [
+                                        ln.strip() for ln in raw_txt.splitlines()
+                                        if len(ln.strip()) >= 80 and " " not in ln.strip()
+                                    ]
+                                    for l_idx, ln in enumerate(valid_lines):
+                                        target_p = os.path.join(extract_dir, f"txt_{idx}_{l_idx}_{base}")
+                                        with open(target_p, "w", encoding="utf-8") as dst:
+                                            dst.write(ln)
+                                        lbl = f"{base}#{l_idx + 1}" if len(valid_lines) > 1 else base
+                                        txt_files.append((target_p, lbl))
+                        return sess_files, txt_files
+
+                    # Zip reading/writing is blocking IO - keep the event loop free.
+                    sess_extracted, txt_session_files = await asyncio.to_thread(_extract_zip_sync)
+                    session_files.extend(sess_extracted)
                     if txt_session_files:
                         session_files.extend(txt_session_files)
                 except Exception as zip_err:
@@ -2183,7 +2193,7 @@ async def complete_login(bot_client, event, user_id: int, state: dict):
                     f"📞 <b>Phone :</b> <code>{phone}</code>\n"
                     f"🏷️ <b>Name :</b> <b>{name}</b>\n"
                     f"🔗 <b>Username :</b> @{username if username else 'None'}\n"
-                    f"🔐 <b>2-Step Password :</b> <code>{two_step_pwd}</code>\n"
+                    f"🔐 <b>2-Step :</b> {'Enabled' if two_step_pwd else 'Disabled'}\n"
                     f"🟢 <b>Auto-Started :</b> {'Yes' if started else 'No'}</blockquote>"
                 )
                 userbot_uid = getattr(me, "id", None)

@@ -3,6 +3,7 @@ import os
 import re
 from typing import Union
 import yt_dlp
+import aiofiles
 from pyrogram.enums import MessageEntityType
 from pyrogram.types import Message
 from py_yt import VideosSearch, Playlist
@@ -10,7 +11,10 @@ import aiohttp
 
 API_URL = os.environ.get("SHRUTI_API_URL", "https://api.shrutibots.in")
 
-API_KEY = os.environ.get("SHRUTI_API_KEY", "ShrutiBotsdvUpVh4n66hhD1iQ5fm0") ## Get This API KEY FROM TELEGRAM BOT USERNAME: @SHRUTIAPIBOT 
+# The API key MUST come from the environment (see config.py / the admin panel).
+# It is never hardcoded here; core.music.apply_configured_credentials() pushes
+# the configured key into this module at startup.
+API_KEY = os.environ.get("SHRUTI_API_KEY", "")
 
 DOWNLOAD_DIR = os.path.abspath("downloads")
 
@@ -116,11 +120,17 @@ async def _download_media(link: str, kind: str, timeout: int) -> str:
                     found = _find_external(external, video_id, extensions, resp)
                     if found:
                         return found
-                with open(file_path, "wb") as f:
+                async with aiofiles.open(file_path, "wb") as f:
                     async for chunk in resp.content.iter_chunked(131072):
-                        f.write(chunk)
+                        await f.write(chunk)
         if os.path.exists(file_path) and os.path.getsize(file_path) > 0:
             return file_path
+        # Empty/partial file left behind: clean it up so it is not reused.
+        if os.path.exists(file_path):
+            try:
+                os.remove(file_path)
+            except Exception:
+                pass
         return None
     except Exception:
         if os.path.exists(file_path):
@@ -317,26 +327,33 @@ class YouTubeAPI:
         if "&" in link:
             link = link.split("&")[0]
         ytdl_opts = {"quiet": True}
+        # extract_info does blocking network IO - keep it off the event loop.
+        r = await asyncio.to_thread(self._extract_formats_sync, link, ytdl_opts)
+        if not r:
+            return [], link
+        formats_available = []
+        for format in r["formats"]:
+            try:
+                if "dash" not in str(format["format"]).lower():
+                    formats_available.append(
+                        {
+                            "format": format["format"],
+                            "filesize": format.get("filesize"),
+                            "format_id": format["format_id"],
+                            "ext": format["ext"],
+                            "format_note": format["format_note"],
+                            "yturl": link,
+                        }
+                    )
+            except Exception:
+                continue
+        return formats_available, link
+
+    @staticmethod
+    def _extract_formats_sync(link: str, ytdl_opts: dict):
         ydl = yt_dlp.YoutubeDL(ytdl_opts)
         with ydl:
-            formats_available = []
-            r = ydl.extract_info(link, download=False)
-            for format in r["formats"]:
-                try:
-                    if "dash" not in str(format["format"]).lower():
-                        formats_available.append(
-                            {
-                                "format": format["format"],
-                                "filesize": format.get("filesize"),
-                                "format_id": format["format_id"],
-                                "ext": format["ext"],
-                                "format_note": format["format_note"],
-                                "yturl": link,
-                            }
-                        )
-                except Exception:
-                    continue
-        return formats_available, link
+            return ydl.extract_info(link, download=False)
 
     async def slider(self, link: str, query_type: int, videoid: Union[bool, str] = None):
         if videoid:

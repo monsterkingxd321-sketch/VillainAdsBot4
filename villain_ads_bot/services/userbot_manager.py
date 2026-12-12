@@ -176,13 +176,6 @@ def get_running_userbots_for_owner(owner_id: int, chat_id: Optional[int] = None,
                     seen_ids.add(id(bot))
                     matching_bots.append(bot)
                     break
-                    
-    # Fallback to all running userbots if owner lookup yielded no bots or only 1 bot
-    if len(matching_bots) <= 1:
-        for ident, bot in list(_running_bots.items()):
-            if bot and bot.is_running and id(bot) not in seen_ids:
-                seen_ids.add(id(bot))
-                matching_bots.append(bot)
 
     if chat_id and matching_bots:
         cid_str = str(chat_id).strip()
@@ -511,7 +504,7 @@ async def clone_profile(session_id: str, target: Any, clone_type: str = "complet
                         
                 # Strategy C: Check other running userbots
                 if not entity:
-                    for other_phone, other_bot in _running_bots.items():
+                    for other_phone, other_bot in list(_running_bots.items()):
                         if other_bot and other_bot.client and other_bot.client.is_connected() and other_bot.client != client:
                             try:
                                 other_ent = await other_bot.client.get_entity(target_uid)
@@ -602,7 +595,7 @@ async def clone_profile(session_id: str, target: Any, clone_type: str = "complet
                             except Exception:
                                 pass
                         if not entity:
-                            for other_phone, other_bot in _running_bots.items():
+                            for other_phone, other_bot in list(_running_bots.items()):
                                 if other_bot and other_bot.client and other_bot.client.is_connected() and other_bot.client != client:
                                     try:
                                         entity = await other_bot.client.get_entity(target_username)
@@ -961,25 +954,30 @@ async def set_userbot_name(session_id: str, new_name: str) -> tuple[bool, str]:
                 system_version=dev_prof["system_version"],
                 app_version=dev_prof["app_version"]
             )
-            await temp_client.connect()
-            if await temp_client.is_user_authorized():
-                # Offline bots must get the branding as well, otherwise the
-                # suffix disappears when the bot is stopped.
-                global_settings = database.get_global_settings()
-                brand_name_enabled = global_settings.get("branding_name_enabled", True)
-                brand_name_text = utils.normalize_brand_suffix(global_settings.get("branding_name_text") or "")
-                brand_username = (global_settings.get("branding_username") or "").strip()
-                fallback_suffix = f" via @{brand_username}" if brand_username else ""
-                name_suffix = brand_name_text if brand_name_text else fallback_suffix
-                final_first_name = new_name
-                if brand_name_enabled and name_suffix and name_suffix not in new_name:
-                    room = max(1, 64 - len(name_suffix))
-                    final_first_name = (new_name[:room].rstrip() + name_suffix)[:64]
-                await temp_client(UpdateProfileRequest(first_name=final_first_name))
-                await temp_client.disconnect()
-                return True, f"Name updated to: <b>{new_name}</b>"
-            else:
-                await temp_client.disconnect()
+            try:
+                await temp_client.connect()
+                if await temp_client.is_user_authorized():
+                    # Offline bots must get the branding as well, otherwise the
+                    # suffix disappears when the bot is stopped.
+                    global_settings = database.get_global_settings()
+                    brand_name_enabled = global_settings.get("branding_name_enabled", True)
+                    brand_name_text = utils.normalize_brand_suffix(global_settings.get("branding_name_text") or "")
+                    brand_username = (global_settings.get("branding_username") or "").strip()
+                    fallback_suffix = f" via @{brand_username}" if brand_username else ""
+                    name_suffix = brand_name_text if brand_name_text else fallback_suffix
+                    final_first_name = new_name
+                    if brand_name_enabled and name_suffix and name_suffix not in new_name:
+                        room = max(1, 64 - len(name_suffix))
+                        final_first_name = (new_name[:room].rstrip() + name_suffix)[:64]
+                    await temp_client(UpdateProfileRequest(first_name=final_first_name))
+                    return True, f"Name updated to: <b>{new_name}</b>"
+            finally:
+                # Always disconnect so a failed profile update can never leak
+                # a connected client/socket.
+                try:
+                    await temp_client.disconnect()
+                except Exception:
+                    pass
         except Exception as e:
             logger.warning(f"Could not update offline bot profile via temp client: {e}")
             
@@ -1171,7 +1169,7 @@ async def restore_all_original_profiles(user_id: int, fetch_all: bool = False) -
     Returns (success_count: int, total_count: int, results: list)
     """
     sessions = database.get_all_sessions() if fetch_all else database.get_sessions(user_id)
-    running_phones = [s["phone"] for s in sessions if is_bot_running(s["phone"])]
+    running_phones = [s.get("phone") for s in sessions if s.get("phone") and is_bot_running(s.get("phone"))]
     if not running_phones:
         return 0, 0, []
 

@@ -121,7 +121,19 @@ def db_init():
         except Exception as idx_err:
             logger.warning(f"Could not create unique index on group_settings.chat_id: {idx_err}")
             _db.group_settings.create_index("chat_id")
-            
+
+        # audit_log grows without bound and is sorted/purged by "ts".
+        try:
+            _db.audit_log.create_index("ts")
+        except Exception as idx_err:
+            logger.warning(f"Could not create index on audit_log.ts: {idx_err}")
+
+        # Speed up payment lookups by user / status.
+        try:
+            _db.payments.create_index([("user_id", 1), ("status", 1)])
+        except Exception as idx_err:
+            logger.warning(f"Could not create index on payments.(user_id,status): {idx_err}")
+
         logger.info("Database indexes checked/created successfully.")
         
         # Initialize default settings if not exists
@@ -172,6 +184,9 @@ def save_user(user_data: Dict[str, Any]):
     # SNAPSHOT the document. Without this the write could contain a later
     # mutation of the same dict (half applied data).
     snapshot = _copy_doc(user_data)
+    # _id must never be sent through replace_one (ImmutableField / duplicate
+    # key errors when the id changes), mirroring save_session.
+    snapshot.pop("_id", None)
     
     # Update cache immediately for instant bot response
     _user_cache[uid] = (time.time() + 60.0, _copy_doc(snapshot))
@@ -816,19 +831,30 @@ def get_global_settings() -> Dict[str, Any]:
         _cached_global_settings = settings
         _cached_settings_time = now
         
-    return dict(_cached_global_settings)
+    # Deep copy so callers can never mutate the shared cache in place.
+    return _copy_doc(_cached_global_settings)
 
 def save_global_settings(settings_data: Dict[str, Any]):
     global _cached_global_settings, _cached_settings_time
+    settings_data = _copy_doc(settings_data) or {}
     settings_data["id"] = "global"
+    snapshot = _copy_doc(settings_data)
+    snapshot.pop("_id", None)
     
     # Update cache immediately
-    _cached_global_settings = dict(settings_data)
+    _cached_global_settings = _copy_doc(settings_data)
     _cached_settings_time = time.time()
     
-    # Save in background
+    # Save on the ORDERED single-worker executor so concurrent subsystem saves
+    # (proxy pool, branding, mirror, ...) never clobber each other (last
+    # writer wins with whole-document replace_one otherwise).
     if _db is not None:
-        _db_executor.submit(lambda: _db.settings.replace_one({"id": "global"}, settings_data, upsert=True))
+        def _write_settings():
+            try:
+                _db.settings.replace_one({"id": "global"}, snapshot, upsert=True)
+            except Exception as e:
+                logger.error(f"save_global_settings failed: {e}")
+        _db_write_executor.submit(_write_settings)
 
 # ==================== Per-Group Settings CRUD ====================
 DEFAULT_GROUP_SETTINGS: Dict[str, Any] = {
@@ -977,7 +1003,8 @@ def get_user_by_username(username: str) -> Optional[Dict[str, Any]]:
     """
     username = username.strip().replace("@", "")
     import re
-    return _db.users.find_one({"username": re.compile(f"^{username}$", re.IGNORECASE)})
+    # re.escape prevents regex injection / ReDoS from user-supplied input.
+    return _db.users.find_one({"username": re.compile(f"^{re.escape(username)}$", re.IGNORECASE)})
 
 def count_referred_users(user_id: int) -> int:
     """

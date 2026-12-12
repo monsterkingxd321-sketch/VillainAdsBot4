@@ -67,20 +67,13 @@ def register_handlers(client):
         payment_id = event.pattern_match.group(2)
         admin_id = event.sender_id
         
-        # 1. Verify clicker is an administrator
+        # 1. Verify clicker is an administrator (strict: only bot admins /
+        #    original admins. Being an admin of the chat where the card was
+        #    posted must NOT grant bot-admin rights.)
         global_settings = database.get_global_settings()
         admins = global_settings.get("admins", [])
         
-        # Fallback check: also check if user is a chat administrator in the group where clicked
-        is_chat_admin = False
-        try:
-            permissions = await event.client.get_permissions(event.chat_id, admin_id)
-            if permissions.is_admin or permissions.is_creator:
-                is_chat_admin = True
-        except Exception:
-            pass
-            
-        if admin_id not in admins and admin_id not in config.ORIGINAL_ADMIN_IDS and not is_chat_admin:
+        if admin_id not in admins and admin_id not in config.ORIGINAL_ADMIN_IDS:
             await event.answer(utils.get_text("error_not_admin", "en"), alert=True)
             return
             
@@ -224,19 +217,12 @@ def register_handlers(client):
         payment_id = event.pattern_match.group(1)
         admin_id = event.sender_id
         
-        # Verify clicker is an administrator
+        # Verify clicker is an administrator (strict: only bot admins /
+        # original admins, never chat-admin status).
         global_settings = database.get_global_settings()
         admins = global_settings.get("admins", [])
         
-        is_chat_admin = False
-        try:
-            permissions = await event.client.get_permissions(event.chat_id, admin_id)
-            if permissions.is_admin or permissions.is_creator:
-                is_chat_admin = True
-        except Exception:
-            pass
-            
-        if admin_id not in admins and admin_id not in config.ORIGINAL_ADMIN_IDS and not is_chat_admin:
+        if admin_id not in admins and admin_id not in config.ORIGINAL_ADMIN_IDS:
             await event.answer(utils.get_text("error_not_admin", "en"), alert=True)
             return
             

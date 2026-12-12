@@ -3619,7 +3619,7 @@ def register_handlers(client):
         except Exception:
             await event.respond(prompt_text, buttons=buttons)
 
-    @client.on(events.CallbackQuery(pattern=r"^vc_join_(?!(?:grp_|all_|multi_grp_))(.+)$"))
+    @client.on(events.CallbackQuery(pattern=r"^vc_join_(?!(?:grp|all|multi)_)(.+)$"))
     async def vc_join_callback(event):
         phone = event.pattern_match.group(1)
         user_id = event.sender_id
@@ -3629,6 +3629,11 @@ def register_handlers(client):
         if not userbot_manager.is_bot_running(phone):
             await event.answer("⚠️ Userbot must be running to join a VC.", alert=True)
             return
+
+        try:
+            await event.answer()
+        except Exception:
+            pass
             
         _bot_action_states[user_id] = {
             "phone": phone,
@@ -3861,7 +3866,12 @@ def register_handlers(client):
         if not userbot_manager.is_bot_running(phone):
             await event.answer("⚠️ Userbot must be running to clone a profile.", alert=True)
             return
-            
+
+        try:
+            await event.answer()
+        except Exception:
+            pass
+
         text = utils.format_html_message(
             "<blockquote><b>» 👤 Profile Cloning Options</b>\n\n"
             "Choose Which Aspect Of The Target Profile You Would Like To Clone To Your Userbot:</blockquote>"
@@ -4087,6 +4097,10 @@ def register_handlers(client):
     # ------------------ Core Controls ------------------
     @client.on(events.CallbackQuery(pattern=r"^start_bot_(.+)$"))
     async def start_bot_callback(event):
+        try:
+            await event.answer()
+        except Exception:
+            pass
         phone = event.pattern_match.group(1)
         user_id = _admin_impersonation.get(event.sender_id, event.sender_id)
         
@@ -4108,6 +4122,10 @@ def register_handlers(client):
 
     @client.on(events.CallbackQuery(pattern=r"^stop_bot_(.+)$"))
     async def stop_bot_callback(event):
+        try:
+            await event.answer()
+        except Exception:
+            pass
         phone = event.pattern_match.group(1)
         user_id = _admin_impersonation.get(event.sender_id, event.sender_id)
         
@@ -4214,6 +4232,10 @@ def register_handlers(client):
 
     @client.on(events.CallbackQuery(pattern=r"^delete_bot_(.+)$"))
     async def delete_bot_callback(event):
+        try:
+            await event.answer()
+        except Exception:
+            pass
         phone = event.pattern_match.group(1)
         user_id = _admin_impersonation.get(event.sender_id, event.sender_id)
         
@@ -4514,6 +4536,10 @@ def register_handlers(client):
 
     @client.on(events.CallbackQuery(pattern=r"^change_name_(.+)$"))
     async def change_name_callback(event):
+        try:
+            await event.answer()
+        except Exception:
+            pass
         phone = event.pattern_match.group(1).strip()
         user_id = event.sender_id
         user = database.get_user(user_id)
@@ -4593,6 +4619,10 @@ def register_handlers(client):
     # ------------------ Interval settings ------------------
     @client.on(events.CallbackQuery(pattern=r"^set_interval_(.+)$"))
     async def set_interval_callback(event):
+        try:
+            await event.answer()
+        except Exception:
+            pass
         phone = event.pattern_match.group(1)
         user_id = event.sender_id
         user = database.get_user(user_id)

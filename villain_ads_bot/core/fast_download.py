@@ -101,7 +101,6 @@ class _ParallelDownloader:
     def __init__(self, client: TelegramClient, dc_id: int):
         self.client = client
         self.dc_id = dc_id
-        self.loop = client.loop or asyncio.get_event_loop()
         self.auth_key: Optional[AuthKey] = (
             client.session.auth_key if dc_id == client.session.dc_id else None
         )
@@ -121,13 +120,20 @@ class _ParallelDownloader:
 
         if not self.auth_key:
             auth = await self.client(ExportAuthorizationRequest(self.dc_id))
+            # The client's _init_request is a SHARED object. Swap its query
+            # only for the duration of this request and restore it afterwards,
+            # otherwise concurrent exports corrupt each other's handshake.
+            original_query = self.client._init_request.query
             self.client._init_request.query = ImportAuthorizationRequest(
                 id=auth.id,
                 bytes=auth.bytes
             )
-            req = InvokeWithLayerRequest(LAYER, self.client._init_request)
-            await sender.send(req)
-            self.auth_key = sender.auth_key
+            try:
+                req = InvokeWithLayerRequest(LAYER, self.client._init_request)
+                await sender.send(req)
+                self.auth_key = sender.auth_key
+            finally:
+                self.client._init_request.query = original_query
 
         self.senders.append(sender)
         return sender

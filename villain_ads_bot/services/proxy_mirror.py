@@ -26,6 +26,9 @@ logger = logging.getLogger(__name__)
 
 MIRROR_CHANNEL_KEY = "proxy_mirror_channel"
 LAST_MIRROR_KEY = "proxy_last_mirror"
+# Highest source-channel message id that was already mirrored. Used to avoid
+# re-posting the same proxies every time the auto mirror loop runs.
+LAST_MIRROR_ID_KEY = "proxy_last_mirror_id"
 
 # The callback data of a mirrored connect button.
 CONNECT_PREFIX = "proxy_connect_"
@@ -70,6 +73,26 @@ def get_last_mirror() -> float:
         return 0.0
 
 
+def get_last_mirrored_id() -> int:
+    """Highest source message id already mirrored (0 when none yet)."""
+    try:
+        from villain_ads_bot.data import database
+        settings = database.get_global_settings() or {}
+        return int(settings.get(LAST_MIRROR_ID_KEY, 0) or 0)
+    except Exception:
+        return 0
+
+
+def set_last_mirrored_id(message_id: int) -> None:
+    try:
+        from villain_ads_bot.data import database
+        settings = database.get_global_settings() or {}
+        settings[LAST_MIRROR_ID_KEY] = int(message_id or 0)
+        database.save_global_settings(settings)
+    except Exception:
+        pass
+
+
 def _extract_proxies(text: str) -> list:
     """Returns every proxy of a message (in the order they appear)."""
     from villain_ads_bot.core import proxy as proxy_tool
@@ -107,10 +130,14 @@ def build_connect_buttons(message_id: int, count: int):
     return buttons
 
 
-async def mirror_once(client, source: str = None, target: str = None, limit: int = 25) -> dict:
+async def mirror_once(client, source: str = None, target: str = None, limit: int = 25, force: bool = False) -> dict:
     """
     Mirrors the latest messages of the source channel into the target
     channel, rebuilding the connect buttons.
+
+    Only messages NEWER than the last mirrored one are copied, so the
+    auto-loop never re-posts the same proxies. Pass force=True to ignore
+    the marker (used by the manual "Copy Now" button).
 
     Returns {"ok", "mirrored", "proxies", "error"}.
     """
@@ -140,7 +167,20 @@ async def mirror_once(client, source: str = None, target: str = None, limit: int
         result["error"] = f"Could not read the source channel: {e}"
         return result
 
-    for message in reversed(messages or []):
+    messages = messages or []
+    last_id = 0 if force else get_last_mirrored_id()
+    all_ids = [int(getattr(m, "id", 0) or 0) for m in messages]
+    newest_id = max(all_ids) if all_ids else last_id
+    # First ever run (no marker) and not forced: just seed the marker so we
+    # never mass-duplicate the channel's existing history.
+    if not force and last_id == 0:
+        set_last_mirrored_id(newest_id)
+        result["ok"] = True
+        return result
+
+    for message in reversed(messages):
+        if int(getattr(message, "id", 0) or 0) <= last_id:
+            continue
         text = getattr(message, "text", None) or getattr(message, "message", None) or ""
         proxies = _extract_proxies(text)
         if not proxies:
@@ -166,10 +206,14 @@ async def mirror_once(client, source: str = None, target: str = None, limit: int
         result["mirrored"] += 1
         result["proxies"] += len(proxies)
 
+    # Advance the marker so these messages are never mirrored again.
+    if newest_id > last_id:
+        set_last_mirrored_id(newest_id)
+
     # The fresh proxies also go into the pool, so the accounts can use them.
     try:
         all_proxies = []
-        for message in messages or []:
+        for message in messages:
             text = getattr(message, "text", None) or getattr(message, "message", None) or ""
             all_proxies.extend(_extract_proxies(text))
         if all_proxies:

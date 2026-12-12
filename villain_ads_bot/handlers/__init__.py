@@ -24,3 +24,16 @@ def register_all_handlers(client):
     player.register_handlers(client)
     group_manager.register_handlers(client)
 
+    # Safety net registered LAST so real handlers get the first chance to send
+    # their own toast/alert. Telethon's answer() is idempotent, so if any
+    # handler already answered this is a no-op; otherwise it stops the loading
+    # spinner instantly instead of leaving the user waiting for a timeout.
+    from telethon import events as _events
+
+    @client.on(_events.CallbackQuery())
+    async def _auto_answer_callbacks(event):
+        try:
+            await event.answer()
+        except Exception:
+            pass
+

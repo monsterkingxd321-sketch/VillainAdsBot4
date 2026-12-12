@@ -18,7 +18,11 @@ import errno
 import os
 import time
 
-LOCK_DIR = "user_data/.locks"
+try:
+    from villain_ads_bot import config as _config
+    LOCK_DIR = os.path.join(_config.USER_DATA_DIR, ".locks")
+except Exception:
+    LOCK_DIR = os.path.join("user_data", ".locks")
 
 
 def _lock_path(session_id: str) -> str:
@@ -36,8 +40,6 @@ def _pid_alive(pid: int) -> bool:
             return True
         except OSError:
             return False
-    except Exception:
-        return False
 
 
 def acquire(session_id: str) -> bool:

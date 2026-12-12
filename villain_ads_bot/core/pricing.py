@@ -115,12 +115,7 @@ def plan_price_per_slot(plan: dict) -> float:
 def plan_is_unlimited(plan: dict) -> bool:
     """Returns True when the plan grants an unlimited number of slots."""
     plan = plan or {}
-    if plan.get("unlimited"):
-        return True
-    try:
-        return int(plan.get("slots", 0) or 0) <= 0 and bool(plan.get("unlimited", False))
-    except (TypeError, ValueError):
-        return False
+    return bool(plan.get("unlimited", False))
 
 
 def breakdown(qty: int, price_per_slot: float = None) -> dict:

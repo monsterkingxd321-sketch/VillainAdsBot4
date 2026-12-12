@@ -775,7 +775,9 @@ async def check_force_sub(client, user_id: int) -> list:
     not_joined = []
     channels = database.get_force_channels()
     for ch in channels:
-        ch_id = ch["channel_id"]
+        ch_id = str(ch.get("channel_id", "")).strip()
+        if not ch_id:
+            continue
         try:
             peer = int(ch_id) if (ch_id.startswith("-") or ch_id.isdigit()) else ch_id
             await asyncio.wait_for(client(GetParticipantRequest(
@@ -792,6 +794,10 @@ async def check_force_sub(client, user_id: int) -> list:
     # If they joined everything, cache it for 300 seconds (5 minutes).
     # If they are missing some channels, cache it for 60 seconds (1 minute).
     cache_duration = 300 if not not_joined else 60
+    # Keep the in-memory cache bounded: evict expired entries when it grows.
+    if len(_force_sub_cache) > 500:
+        for uid in [u for u, (exp, _) in list(_force_sub_cache.items()) if now >= exp]:
+            _force_sub_cache.pop(uid, None)
     _force_sub_cache[user_id] = (now + cache_duration, not_joined)
     
     return not_joined

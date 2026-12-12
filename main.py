@@ -32,6 +32,15 @@ try:
 except Exception:
     pass
 
+# Warn (without breaking) when the repo's embedded default music keys are
+# still in use - they should be rotated and provided via .env.
+try:
+    if config.SHRUTI_API_KEY and config.SHRUTI_API_KEY.startswith("ShrutiBotsdv"):
+        print("[!] WARNING: default music API key is in use. "
+              "Set SHRUTI_API_KEY in .env and rotate the key.", flush=True)
+except Exception:
+    pass
+
 # Create directories if they do not exist
 os.makedirs(config.USER_DATA_DIR, exist_ok=True)
 

@@ -232,8 +232,6 @@ def register_handlers(client):
             await event.delete()
         except Exception:
             pass
-        except Exception:
-            pass
 
     # ==================== Subscription Plan Upgrades checkout ====================
     @client.on(events.CallbackQuery(pattern=r"^buy_plan_(.+)$"))

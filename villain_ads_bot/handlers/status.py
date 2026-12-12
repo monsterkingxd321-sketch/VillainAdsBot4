@@ -67,4 +67,8 @@ def register_handlers(client):
 
     @client.on(events.CallbackQuery(pattern="^menu_status$"))
     async def status_callback(event):
+        try:
+            await event.answer()
+        except Exception:
+            pass
         await render_status_dashboard(event, event.sender_id)

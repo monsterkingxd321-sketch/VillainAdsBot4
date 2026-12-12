@@ -282,14 +282,14 @@ async def download_media(query: str, download_type: str = "audio") -> tuple:
         ext = "mp3" if download_type == "audio" else "mp4"
         cached_file = os.path.join(DOWNLOAD_DIR, f"{vidid}_{prefix}.{ext}")
         if os.path.exists(cached_file) and os.path.getsize(cached_file) > 10000:
-            if download_type != "video" or _has_valid_video_stream(cached_file):
+            if download_type != "video" or await asyncio.to_thread(_has_valid_video_stream, cached_file):
                 logger.info(f"Using cached file: {cached_file}")
                 return cached_file, title, duration_sec, final_thumb
 
         # The youtube module caches as "<video_id>.mp3" / "<video_id>.mp4"
         plain_cached = os.path.join(DOWNLOAD_DIR, f"{vidid}.{ext}")
         if os.path.exists(plain_cached) and os.path.getsize(plain_cached) > 10000:
-            if download_type != "video" or _has_valid_video_stream(plain_cached):
+            if download_type != "video" or await asyncio.to_thread(_has_valid_video_stream, plain_cached):
                 logger.info(f"Using cached file: {plain_cached}")
                 return plain_cached, title, duration_sec, final_thumb
 
@@ -298,7 +298,7 @@ async def download_media(query: str, download_type: str = "audio") -> tuple:
             if fname.startswith(f"{vidid}_{prefix}") and not fname.endswith(".jpg"):
                 full_p = os.path.join(DOWNLOAD_DIR, fname)
                 if os.path.getsize(full_p) > 10000:
-                    if download_type != "video" or _has_valid_video_stream(full_p):
+                    if download_type != "video" or await asyncio.to_thread(_has_valid_video_stream, full_p):
                         logger.info(f"Using cached file matching prefix: {full_p}")
                         return full_p, title, duration_sec, final_thumb
 
@@ -527,8 +527,7 @@ async def call_gpt_api(api_key: str, user_message: str) -> str:
             logger.error(f"GPT API request error: {err}")
             return "⚠️ GPT Assistant temporarily unavailable."
 
-    loop = asyncio.get_event_loop()
-    return await loop.run_in_executor(None, _send)
+    return await asyncio.to_thread(_send)
 
 async def join_vc(client: TelegramClient, peer_id: int) -> bool:
     """
@@ -1655,6 +1654,9 @@ class UserBot:
         self.current_vc_chat_id: Optional[int] = None
         self.current_vc_link: Optional[str] = None
         self.pytgcalls_client: Optional[object] = None
+        # Guards one-time PyTgCalls client creation against concurrent callers.
+        self._pytgcalls_lock = asyncio.Lock()
+        self._active_media_file: Optional[str] = None
         self.is_muted = True
         self.current_song: Optional[dict] = None
         self._song_started_at = 0.0
@@ -2340,15 +2342,90 @@ class UserBot:
     async def get_pytgcalls(self):
         if not PYTGCALLS_AVAILABLE or PyTgCalls is None:
             raise RuntimeError("PyTgCalls is not available or supported in this environment.")
-        if not self.pytgcalls_client:
-            self.pytgcalls_client = PyTgCalls(self.client)
-            
-            if hasattr(self.pytgcalls_client, "on_update"):
-                try:
-                    from pytgcalls.types import StreamEnded
-                    @self.pytgcalls_client.on_update()
-                    async def handle_stream_update(client, update):
-                        if isinstance(update, StreamEnded):
+        if self.pytgcalls_client:
+            return self.pytgcalls_client
+        # Serialize initialization so two concurrent callers never build two clients.
+        async with self._pytgcalls_lock:
+            if not self.pytgcalls_client:
+                self.pytgcalls_client = PyTgCalls(self.client)
+                
+                if hasattr(self.pytgcalls_client, "on_update"):
+                    try:
+                        from pytgcalls.types import StreamEnded
+                        @self.pytgcalls_client.on_update()
+                        async def handle_stream_update(client, update):
+                            if isinstance(update, StreamEnded):
+                                try:
+                                    raw_chat_id = getattr(update, "chat_id", None)
+                                    if raw_chat_id:
+                                        from villain_ads_bot.handlers.player import _chat_queues, _active_chat_players
+                                        cid_candidates = [raw_chat_id]
+                                        try:
+                                            cid_candidates.append(int(raw_chat_id))
+                                        except Exception:
+                                            pass
+                                        try:
+                                            cid_candidates.append(str(raw_chat_id))
+                                        except Exception:
+                                            pass
+
+                                        active = None
+                                        for cid in cid_candidates:
+                                            if cid in _active_chat_players:
+                                                active = _active_chat_players[cid]
+                                                break
+
+                                        # 1. Companion userbot check: Companion bots must NEVER stop playback or delete chat card
+                                        active_bot = active.get("bot") if isinstance(active, dict) else None
+                                        if active_bot and active_bot != self:
+                                            logger.info(f"StreamEnded on companion userbot {self.session_id}: idling in VC {raw_chat_id}")
+                                            await self.idle_in_vc(raw_chat_id, force=True)
+                                            return
+
+                                        # 2. Debounce check: Ignore premature StreamEnded caused by stream switch from idle/silence
+                                        song_started = getattr(self, "_song_started_at", 0.0)
+                                        song_dur = getattr(self, "_song_duration", 0.0) or 30.0
+                                        elapsed = time.time() - song_started
+                                        if (elapsed < 12.0) and (song_dur > 15.0):
+                                            logger.warning(
+                                                f"Ignoring premature StreamEnded on chat {raw_chat_id} on {self.session_id} "
+                                                f"(elapsed {elapsed:.1f}s < 12s, duration {song_dur}s)"
+                                            )
+                                            return
+
+                                        has_active_song = bool(active or getattr(self, "current_song", None))
+
+                                        queue = []
+                                        for cid in cid_candidates:
+                                            if cid in _chat_queues and _chat_queues[cid]:
+                                                queue = _chat_queues[cid]
+                                                break
+
+                                        if has_active_song:
+                                            self.current_song = None
+                                            if queue:
+                                                from villain_ads_bot.handlers.player import play_next_in_queue
+                                                await play_next_in_queue(raw_chat_id)
+                                            else:
+                                                for cid in cid_candidates:
+                                                    _active_chat_players.pop(cid, None)
+                                                if active:
+                                                    from villain_ads_bot.handlers.player import _delete_card_by_session
+                                                    await _delete_card_by_session(active, raw_chat_id)
+                                                await self.stop_song(raw_chat_id, leave_vc=False)
+                                        else:
+                                            # Silence/idle stream finished. Userbot is idling in VC.
+                                            # DO NOT leave voice chat! Keep userbot in VC with idle stream.
+                                            logger.info(f"StreamEnded for idle VC {raw_chat_id} on userbot {self.session_id}: keeping connected.")
+                                            await self.idle_in_vc(raw_chat_id, force=True)
+                                except Exception as e:
+                                    logger.error(f"Error in handle_stream_update: {e}")
+                    except Exception as reg_err:
+                        logger.warning(f"Could not register StreamEnded update listener: {reg_err}")
+                elif hasattr(self.pytgcalls_client, "on_stream_end"):
+                    try:
+                        @self.pytgcalls_client.on_stream_end()
+                        async def on_stream_end(client, update):
                             try:
                                 raw_chat_id = getattr(update, "chat_id", None)
                                 if raw_chat_id:
@@ -2369,20 +2446,20 @@ class UserBot:
                                             active = _active_chat_players[cid]
                                             break
 
-                                    # 1. Companion userbot check: Companion bots must NEVER stop playback or delete chat card
+                                    # 1. Companion userbot check
                                     active_bot = active.get("bot") if isinstance(active, dict) else None
                                     if active_bot and active_bot != self:
-                                        logger.info(f"StreamEnded on companion userbot {self.session_id}: idling in VC {raw_chat_id}")
+                                        logger.info(f"on_stream_end on companion userbot {self.session_id}: idling in VC {raw_chat_id}")
                                         await self.idle_in_vc(raw_chat_id, force=True)
                                         return
 
-                                    # 2. Debounce check: Ignore premature StreamEnded caused by stream switch from idle/silence
+                                    # 2. Debounce check
                                     song_started = getattr(self, "_song_started_at", 0.0)
                                     song_dur = getattr(self, "_song_duration", 0.0) or 30.0
                                     elapsed = time.time() - song_started
                                     if (elapsed < 12.0) and (song_dur > 15.0):
                                         logger.warning(
-                                            f"Ignoring premature StreamEnded on chat {raw_chat_id} on {self.session_id} "
+                                            f"Ignoring premature on_stream_end on chat {raw_chat_id} on {self.session_id} "
                                             f"(elapsed {elapsed:.1f}s < 12s, duration {song_dur}s)"
                                         )
                                         return
@@ -2408,85 +2485,14 @@ class UserBot:
                                                 await _delete_card_by_session(active, raw_chat_id)
                                             await self.stop_song(raw_chat_id, leave_vc=False)
                                     else:
-                                        # Silence/idle stream finished. Userbot is idling in VC.
-                                        # DO NOT leave voice chat! Keep userbot in VC with idle stream.
-                                        logger.info(f"StreamEnded for idle VC {raw_chat_id} on userbot {self.session_id}: keeping connected.")
+                                        logger.info(f"on_stream_end for idle VC {raw_chat_id} on userbot {self.session_id}: keeping connected.")
                                         await self.idle_in_vc(raw_chat_id, force=True)
                             except Exception as e:
-                                logger.error(f"Error in handle_stream_update: {e}")
-                except Exception as reg_err:
-                    logger.warning(f"Could not register StreamEnded update listener: {reg_err}")
-            elif hasattr(self.pytgcalls_client, "on_stream_end"):
-                try:
-                    @self.pytgcalls_client.on_stream_end()
-                    async def on_stream_end(client, update):
-                        try:
-                            raw_chat_id = getattr(update, "chat_id", None)
-                            if raw_chat_id:
-                                from villain_ads_bot.handlers.player import _chat_queues, _active_chat_players
-                                cid_candidates = [raw_chat_id]
-                                try:
-                                    cid_candidates.append(int(raw_chat_id))
-                                except Exception:
-                                    pass
-                                try:
-                                    cid_candidates.append(str(raw_chat_id))
-                                except Exception:
-                                    pass
+                                logger.error(f"Error in on_stream_end: {e}")
+                    except Exception as reg_err:
+                        logger.warning(f"Could not register on_stream_end listener: {reg_err}")
 
-                                active = None
-                                for cid in cid_candidates:
-                                    if cid in _active_chat_players:
-                                        active = _active_chat_players[cid]
-                                        break
-
-                                # 1. Companion userbot check
-                                active_bot = active.get("bot") if isinstance(active, dict) else None
-                                if active_bot and active_bot != self:
-                                    logger.info(f"on_stream_end on companion userbot {self.session_id}: idling in VC {raw_chat_id}")
-                                    await self.idle_in_vc(raw_chat_id, force=True)
-                                    return
-
-                                # 2. Debounce check
-                                song_started = getattr(self, "_song_started_at", 0.0)
-                                song_dur = getattr(self, "_song_duration", 0.0) or 30.0
-                                elapsed = time.time() - song_started
-                                if (elapsed < 12.0) and (song_dur > 15.0):
-                                    logger.warning(
-                                        f"Ignoring premature on_stream_end on chat {raw_chat_id} on {self.session_id} "
-                                        f"(elapsed {elapsed:.1f}s < 12s, duration {song_dur}s)"
-                                    )
-                                    return
-
-                                has_active_song = bool(active or getattr(self, "current_song", None))
-
-                                queue = []
-                                for cid in cid_candidates:
-                                    if cid in _chat_queues and _chat_queues[cid]:
-                                        queue = _chat_queues[cid]
-                                        break
-
-                                if has_active_song:
-                                    self.current_song = None
-                                    if queue:
-                                        from villain_ads_bot.handlers.player import play_next_in_queue
-                                        await play_next_in_queue(raw_chat_id)
-                                    else:
-                                        for cid in cid_candidates:
-                                            _active_chat_players.pop(cid, None)
-                                        if active:
-                                            from villain_ads_bot.handlers.player import _delete_card_by_session
-                                            await _delete_card_by_session(active, raw_chat_id)
-                                        await self.stop_song(raw_chat_id, leave_vc=False)
-                                else:
-                                    logger.info(f"on_stream_end for idle VC {raw_chat_id} on userbot {self.session_id}: keeping connected.")
-                                    await self.idle_in_vc(raw_chat_id, force=True)
-                        except Exception as e:
-                            logger.error(f"Error in on_stream_end: {e}")
-                except Exception as reg_err:
-                    logger.warning(f"Could not register on_stream_end listener: {reg_err}")
-
-            await self.pytgcalls_client.start()
+                await self.pytgcalls_client.start()
         return self.pytgcalls_client
 
     async def _prepopulate_pytgcalls_cache(self, pytg, chat_id):
@@ -2731,6 +2737,12 @@ class UserBot:
 
             self.is_muted = False
             self.current_song = None
+            # Release the media file so it can be cleaned up on disk.
+            try:
+                utils.unmark_media(getattr(self, "_active_media_file", None))
+            except Exception:
+                pass
+            self._active_media_file = None
             sess_data = database.get_session(self.session_id)
             if sess_data:
                 sess_data["current_song"] = None
@@ -2845,6 +2857,14 @@ class UserBot:
             else:
                 stream_obj = MediaStream(file_path, video_flags=MediaStream.Flags.IGNORE)
                 
+            # Register the new file and release the previous one so the
+            # registry never grows without bound (and old media can be
+            # cleaned up).
+            try:
+                utils.unmark_media(getattr(self, "_active_media_file", None))
+            except Exception:
+                pass
+            self._active_media_file = file_path
             utils.mark_media_active(file_path)
             try:
                 await self._safe_play(pytg, actual_chat, stream_obj)
@@ -2876,6 +2896,8 @@ class UserBot:
                     except Exception:
                         self._song_duration = 0.0
                 except Exception as final_err:
+                    utils.unmark_media(file_path)
+                    self._active_media_file = None
                     return False, f"Could not stream media: {final_err}", None
                     
             song_info = {
@@ -3372,39 +3394,48 @@ class UserBot:
             self.autochat_task.cancel()
             self.autochat_task = None
             
-        if self.vc_keepalive_task:
+        # Cancel the vc keepalive (if it was ever assigned) and EVERY
+        # background task. Previously this whole block lived inside
+        # `if self.vc_keepalive_task:` which was never assigned a Task, so
+        # the cleanup never ran and background tasks (auto-rejoin, queue
+        # timers) survived a stop and kept touching the voice chat.
+        if getattr(self, "vc_keepalive_task", None):
             self.vc_keepalive_task.cancel()
             self.vc_keepalive_task = None
-            
-            # The background tasks were never cancelled. _auto_rejoin_vc sleeps
-            # 3 seconds and then joins a voice chat - even when the userbot was
-            # stopped in the meantime.
-            for task in list(self.bg_tasks):
-                try:
-                    task.cancel()
-                except Exception:
-                    pass
-            self.bg_tasks.clear()
 
-            # 4.2 - the queue, the track timer and the "Now Playing" card were
-            # never cleaned up. The timer kept running and later discarded
-            # every queued track.
+        for task in list(self.bg_tasks):
             try:
-                from villain_ads_bot.handlers import player as _player
-                for chat_id in list(_player._chat_queues.keys()):
-                    try:
-                        await self.stop_song(chat_id)
-                    except Exception:
-                        pass
-                for chat_id, timer in list(_player._track_timer_tasks.items()):
-                    try:
-                        if timer and not timer.done():
-                            timer.cancel()
-                    except Exception:
-                        pass
-                _player._track_timer_tasks.clear()
+                task.cancel()
             except Exception:
                 pass
+        self.bg_tasks.clear()
+
+        # Release the media file so it can be cleaned up on disk.
+        try:
+            utils.unmark_media(getattr(self, "_active_media_file", None))
+        except Exception:
+            pass
+        self._active_media_file = None
+
+        # 4.2 - the queue, the track timer and the "Now Playing" card were
+        # never cleaned up. The timer kept running and later discarded
+        # every queued track.
+        try:
+            from villain_ads_bot.handlers import player as _player
+            for chat_id in list(_player._chat_queues.keys()):
+                try:
+                    await self.stop_song(chat_id)
+                except Exception:
+                    pass
+            for chat_id, timer in list(_player._track_timer_tasks.items()):
+                try:
+                    if timer and not timer.done():
+                        timer.cancel()
+                except Exception:
+                    pass
+            _player._track_timer_tasks.clear()
+        except Exception:
+            pass
             
         if self.pytgcalls_client:
             try:

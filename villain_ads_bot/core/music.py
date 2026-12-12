@@ -8,20 +8,29 @@ configuration (API key / gateway url) into it.
 The values configured in the admin panel win over the `.env` defaults.
 """
 
+import asyncio
 import logging
 
 logger = logging.getLogger(__name__)
+
+# The youtube module holds the gateway url/key as module globals, so two
+# concurrent downloads would clobber each other. Serialise the switch+call.
+_gateway_lock = asyncio.Lock()
 
 
 def get_configured_credentials() -> tuple:
     """
     Returns the (url, key, backup_url) that should be used.
 
-    Priority: admin panel (MongoDB) -> .env / environment -> defaults.
+    Priority: admin panel (MongoDB) -> .env / environment -> config defaults.
+    NOTE: all secrets live in ONE place (config.py, sourced from the
+    environment) so they are never duplicated across the code base.
     """
-    url = "https://api.shrutibots.in"
-    key = "ShrutiBotsdvUpVh4n66hhD1iQ5fm0"
-    backup = "https://music.yukiapi.site"
+    from villain_ads_bot import config
+
+    url = config.SHRUTI_API_URL
+    key = config.SHRUTI_API_KEY
+    backup = config.MEOW_API_URL
 
     try:
         from villain_ads_bot.data import database
@@ -38,11 +47,7 @@ def get_configured_credentials() -> tuple:
         logger.debug(f"Could not read the music settings: {e}")
 
     if "shrutibots" in url.lower() and (not key or not key.startswith("ShrutiBots")):
-        try:
-            import os
-            key = (os.environ.get("SHRUTI_API_KEY") or "").strip() or "ShrutiBotsdvUpVh4n66hhD1iQ5fm0"
-        except Exception:
-            key = "ShrutiBotsdvUpVh4n66hhD1iQ5fm0"
+        key = config.SHRUTI_API_KEY
 
     return url.rstrip("/"), key, backup.rstrip("/")
 
@@ -66,13 +71,13 @@ def apply_configured_credentials() -> tuple:
 
 
 def mask_key(key) -> str:
-    """Masks a key for display purposes."""
+    """Masks a key for display purposes (only the last 4 chars are shown)."""
     if not key:
         return "Not set"
     key = str(key)
-    if len(key) <= 14:
-        return key
-    return f"{key[:10]}{'•' * 6}{key[-4:]}"
+    if len(key) <= 4:
+        return "•" * len(key)
+    return f"{'•' * 8}{key[-4:]}"
 
 
 async def download_with_failover(kind: str, link: str) -> str:
@@ -85,11 +90,14 @@ async def download_with_failover(kind: str, link: str) -> str:
     """
     import os
 
+    from villain_ads_bot import config
+
     primary, _key, backup = apply_configured_credentials()
     gateways = [(primary, _key)]
     if backup and backup != primary and "yuki" not in backup.lower():
-        backup_key = os.environ.get("MEOW_API_KEY", "")
-        gateways.append((backup, backup_key))
+        backup_key = (config.MEOW_API_KEY or "").strip()
+        if backup_key:
+            gateways.append((backup, backup_key))
 
     try:
         from villain_ads_bot.services import youtube as yt
@@ -98,20 +106,21 @@ async def download_with_failover(kind: str, link: str) -> str:
 
     fn = yt.download_video if kind == "video" else yt.download_song
 
-    for gateway_url, gateway_key in gateways:
-        try:
-            yt.API_URL = gateway_url
-            yt.API_KEY = gateway_key
-            result = await fn(link)
-            if result and os.path.exists(result):
-                return result
-        except Exception as e:
-            logger.warning(f"Music gateway {gateway_url} failed: {e}")
+    async with _gateway_lock:
+        for gateway_url, gateway_key in gateways:
+            try:
+                yt.API_URL = gateway_url
+                yt.API_KEY = gateway_key
+                result = await fn(link)
+                if result and os.path.exists(result):
+                    return result
+            except Exception as e:
+                logger.warning(f"Music gateway {gateway_url} failed: {e}")
 
-    # Always restore the primary gateway credentials.
-    try:
-        yt.API_URL = primary
-        yt.API_KEY = _key
-    except Exception:
-        pass
-    return None
+        # Always restore the primary gateway credentials.
+        try:
+            yt.API_URL = primary
+            yt.API_KEY = _key
+        except Exception:
+            pass
+        return None

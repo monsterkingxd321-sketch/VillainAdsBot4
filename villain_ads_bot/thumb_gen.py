@@ -4,7 +4,7 @@ import aiofiles
 import traceback
 import random
 from pathlib import Path
-from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageEnhance
+from PIL import Image, ImageDraw, ImageFont
 from youtubesearchpython import VideosSearch
 from villain_ads_bot import config
 
@@ -18,8 +18,19 @@ CACHE_DIR.mkdir(parents=True, exist_ok=True)
 CANVAS_W = 1280
 CANVAS_H = 720
 
-FONT_BOLD = "C:/Windows/Fonts/arial.ttf"
-FONT_REGULAR = "C:/Windows/Fonts/arial.ttf"
+def _resolve_font(bold: bool) -> str:
+    """Prefers the bundled Roboto font (works on any OS), then Windows Arial."""
+    bundled = CACHE_DIR / ("Roboto-Bold.ttf" if bold else "Roboto-Regular.ttf")
+    if bundled.exists():
+        return str(bundled)
+    win_name = "arialbd.ttf" if bold else "arial.ttf"
+    win_path = f"C:/Windows/Fonts/{win_name}"
+    if os.path.exists(win_path):
+        return win_path
+    return ""
+
+FONT_BOLD = _resolve_font(True)
+FONT_REGULAR = _resolve_font(False)
 
 async def _ensure_fonts():
     pass
@@ -71,7 +82,7 @@ async def gen_thumb(videoid: str):
             base = Image.open(thumb_path).convert("RGB")
             
             try:
-                bg_base = Image.open("ShrutiMusic/assets/elina_thumb_bg.jpg").convert("RGBA")
+                bg_base = Image.open(str(Path(config.PROJECT_ROOT) / "ShrutiMusic" / "assets" / "elina_thumb_bg.jpg")).convert("RGBA")
             except Exception:
                 bg_base = Image.new("RGBA", (CANVAS_W, CANVAS_H))
                 draw_bg = ImageDraw.Draw(bg_base)
@@ -99,6 +110,7 @@ async def gen_thumb(videoid: str):
             new_r, new_g, new_b = colorsys.hsv_to_rgb(new_h, orig_s, orig_v)
             theme_color = (int(new_r * 255), int(new_g * 255), int(new_b * 255), 255)
             
+            using_default_font = False
             try:
                 title_font = ImageFont.truetype(str(FONT_BOLD), 38)
                 subtitle_font = ImageFont.truetype(str(FONT_REGULAR), 20)
@@ -108,6 +120,7 @@ async def gen_thumb(videoid: str):
                 logo_title_font = ImageFont.truetype(str(FONT_BOLD), 24)
                 logo_sub_font = ImageFont.truetype(str(FONT_REGULAR), 12)
             except Exception:
+                using_default_font = True
                 title_font = ImageFont.load_default()
                 subtitle_font = ImageFont.load_default()
                 player_title_font = ImageFont.load_default()
@@ -162,7 +175,7 @@ async def gen_thumb(videoid: str):
                     return text.encode("ascii", "ignore").decode("ascii")
 
             # In case the fallback font is used, strip non-ascii to avoid crash
-            font_is_default = (title_font == ImageFont.load_default())
+            font_is_default = using_default_font
             
             clean_title = title.title()
             if font_is_default:
@@ -214,14 +227,16 @@ async def gen_thumb(videoid: str):
                 draw.line([(line_x, bar_y - h // 2), (line_x, bar_y + h // 2)], fill=theme_color, width=3)
                 
             canvas.save(output, format="PNG", quality=95)
-            try:
-                os.remove(thumb_path)
-            except:
-                pass
 
         import asyncio
-        loop = asyncio.get_event_loop()
-        await loop.run_in_executor(None, _draw_thumb)
+        loop = asyncio.get_running_loop()
+        try:
+            await loop.run_in_executor(None, _draw_thumb)
+        finally:
+            try:
+                os.remove(thumb_path)
+            except Exception:
+                pass
 
         return str(output)
 

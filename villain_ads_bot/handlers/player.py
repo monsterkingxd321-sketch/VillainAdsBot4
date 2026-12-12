@@ -483,6 +483,7 @@ async def _play_next_in_queue_locked(chat_id: int, client=None):
             logger.debug(f"Failed to send queue now playing via main_bot: {send_err}")
             
     # Fallback to userbot if main bot fails or is unavailable
+    ub_client = getattr(bot_obj, "client", None)
     if not sent_msg and ub_client:
         try:
             if thumb_enabled and local_thumb and os.path.exists(local_thumb):
