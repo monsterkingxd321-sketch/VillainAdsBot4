@@ -1426,7 +1426,8 @@ def register_handlers(client):
 
         stopped_sessions = [s for s in sessions if not _is_sess_running(s)]
         if stopped_sessions:
-            start_sem = asyncio.Semaphore(4)
+            # Start every stopped userbot in parallel so all of them can join.
+            start_sem = asyncio.Semaphore(max(4, min(len(stopped_sessions), 15)))
             async def _auto_start_one(s):
                 async with start_sem:
                     ident = _sess_ident(s)
@@ -1919,19 +1920,26 @@ def register_handlers(client):
             
         progress_msg = await event.reply("⚡ <b>Joining All Active VCs Across All Userbots...</b>", parse_mode="html")
 
+        logger.info(f"[VC-ALL] all_slots_vc_join_all triggered by {user_id} for {len(sessions)} slot(s)")
+
         async def _ensure_and_join_all(s):
             p = s.get("phone") or s.get("session_id")
             if not p:
                 return 0, 0
             try:
                 if not userbot_manager.is_bot_running(p):
-                    await asyncio.wait_for(userbot_manager.start_userbot(p, user_id), timeout=10.0)
+                    # Starting a Telethon session can legitimately take a while;
+                    # give it enough time so no userbot is silently skipped.
+                    await asyncio.wait_for(userbot_manager.start_userbot(p, user_id), timeout=45.0)
                 bot_obj = userbot_manager.find_running_bot(p)
                 if not bot_obj:
+                    logger.warning(f"[VC-ALL] {p}: userbot not running, skipped")
                     return 0, 0
-                return await asyncio.wait_for(bot_obj.join_all_active_group_vcs(), timeout=25.0)
+                res = await asyncio.wait_for(bot_obj.join_all_active_group_vcs(), timeout=45.0)
+                logger.info(f"[VC-ALL] {p}: joined {res[0]}/{res[1]} active VC(s)")
+                return res
             except Exception as exc:
-                logger.warning(f"all_slots_vc_join_all timeout/error for {p}: {exc}")
+                logger.warning(f"[VC-ALL] {p}: timeout/error -> {exc}")
                 return 0, 0
 
         res_list = await asyncio.gather(*[_ensure_and_join_all(s) for s in sessions], return_exceptions=True)
@@ -1941,6 +1949,8 @@ def register_handlers(client):
             if isinstance(r, tuple) and len(r) == 2:
                 total_joined += r[0]
                 total_found += r[1]
+
+        logger.info(f"[VC-ALL] all_slots_vc_join_all done: {total_joined}/{total_found} VC(s)")
                 
         try:
             await progress_msg.delete()

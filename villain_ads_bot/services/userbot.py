@@ -1929,9 +1929,10 @@ class UserBot:
 
             # 5. Attempt join: PyTgCalls first (if available)
             joined = False
+            join_method = None
             if PYTGCALLS_AVAILABLE and PyTgCalls is not None:
                 try:
-                    pytg = await asyncio.wait_for(self.get_pytgcalls(), timeout=8.0)
+                    pytg = await asyncio.wait_for(self.get_pytgcalls(), timeout=4.0)
                     if group_call and not isinstance(group_call, GroupCallDiscarded):
                         try:
                             bind_client = getattr(pytg._app, '_bind_client', None)
@@ -1952,8 +1953,9 @@ class UserBot:
                         try:
                             # Stream looped silence infinitely so Telegram never disconnects the WebRTC connection!
                             stream = MediaStream(silence_file, ffmpeg_parameters="-stream_loop -1")
-                            await asyncio.wait_for(self._safe_play(pytg, full_chat_id, stream), timeout=10.0)
+                            await asyncio.wait_for(self._safe_play(pytg, full_chat_id, stream), timeout=6.0)
                             joined = True
+                            join_method = "PyTgCalls"
                         except Exception as join_err:
                             logger.debug(f"Initial silence stream play note: {join_err}")
                         if joined:
@@ -1992,6 +1994,7 @@ class UserBot:
                             muted=True
                         ))
                         joined = True
+                        join_method = "native MTProto"
                         logger.info(f"Successfully joined VC for {chat_title} using native MTProto with SSRC {random_ssrc}")
                         break
                     except Exception as nat_err:
@@ -2017,6 +2020,10 @@ class UserBot:
             if not hasattr(self, "joined_vc_titles") or self.joined_vc_titles is None:
                 self.joined_vc_titles = {}
             self.joined_vc_titles[full_chat_id] = chat_title
+            logger.info(
+                f"[VC-JOIN] {self.session_id}: joined '{chat_title}' ({full_chat_id}) "
+                f"via {join_method or 'unknown'}"
+            )
 
             # Offload DB persistence and participant state sync so join returns immediately (<1s)
             def _save_vc_db():
@@ -2042,41 +2049,53 @@ class UserBot:
 
     async def find_active_group_vcs(self) -> list:
         """
-        Scans all group dialogs of this userbot and returns a list of (chat_id, chat_title, entity)
-        for all groups that currently have an active Voice Chat.
-        Uses fast call_active check to avoid excessive API requests.
+        Scans ALL group dialogs of this userbot and returns a list of (chat_id, chat_title, entity)
+        for every group that currently has an active Voice Chat.
+
+        Detection strategy (fast + reliable):
+          1. Zero-cost fast path: use the ``call_active`` / ``call_not_empty`` flags that
+             Telegram already sends inside the dialog list (no extra API calls).
+          2. Safety net: probe the most recent groups whose flag may be stale, bounded by a
+             hard time budget so the whole scan still finishes in ~1-2 seconds.
         """
         if not self.is_running or not self.client or not self.client.is_connected():
             return []
 
         active_vcs = []
+        started = time.monotonic()
         try:
-            dialogs = await asyncio.wait_for(self.client.get_dialogs(limit=80), timeout=5.0)
+            # Full dialog list. Telethon keeps the entity cache warm, so repeat calls
+            # are cheap. Fall back to a single bounded page when the server is slow.
+            try:
+                dialogs = await asyncio.wait_for(self.client.get_dialogs(limit=None), timeout=6.0)
+            except Exception:
+                dialogs = await asyncio.wait_for(self.client.get_dialogs(limit=200), timeout=4.0)
+
             group_dialogs = [
                 d for d in dialogs
                 if d.is_group and not getattr(d.entity, "broadcast", False)
             ]
 
-            checked_ids = set()
-            # Fast check: call_active or call_not_empty flag directly present on entity
+            pending = []
+            # 1. Fast path: flags Telegram already sent us (covers the vast majority of VCs).
             for d in group_dialogs:
                 ent = d.entity
-                has_active = bool(
-                    getattr(ent, "call_active", False) or
-                    getattr(ent, "call_not_empty", False)
-                )
-                if has_active:
+                if getattr(ent, "call_active", False) or getattr(ent, "call_not_empty", False):
                     active_vcs.append((d.id, d.title or f"Chat {d.id}", ent))
-                    checked_ids.add(d.id)
+                else:
+                    pending.append(d)
 
-            # Always probe top 15 recent groups not yet detected (catches newly started VCs where call_active is stale)
-            candidates = [d for d in group_dialogs if d.id not in checked_ids][:15]
+            # 2. Safety net for stale flags (e.g. a VC that just started). Probe the most
+            #    recent candidates concurrently, capped by a strict wall-clock budget so
+            #    the scan never becomes slow no matter how many groups the account has.
+            candidates = pending[:40]
             if candidates:
                 from telethon.tl.functions.channels import GetFullChannelRequest
                 from telethon.tl.functions.messages import GetFullChatRequest
                 from telethon.tl.types import Channel, GroupCallDiscarded
 
-                probe_sem = asyncio.Semaphore(10)
+                probe_budget = 1.0 if active_vcs else 2.0
+                probe_sem = asyncio.Semaphore(20)
 
                 async def _probe(d):
                     async with probe_sem:
@@ -2084,23 +2103,40 @@ class UserBot:
                             ent = d.entity
                             target_ent = await self.client.get_input_entity(ent)
                             if isinstance(ent, Channel) or hasattr(ent, "access_hash"):
-                                full = await asyncio.wait_for(self.client(GetFullChannelRequest(target_ent)), timeout=2.0)
+                                full = await self.client(GetFullChannelRequest(target_ent))
                             else:
-                                full = await asyncio.wait_for(self.client(GetFullChatRequest(getattr(ent, "id", d.id))), timeout=2.0)
+                                full = await self.client(GetFullChatRequest(getattr(ent, "id", d.id)))
                             g_call = full.full_chat.call
                             if g_call and not isinstance(g_call, GroupCallDiscarded):
                                 return (d.id, d.title or f"Chat {d.id}", ent)
                         except Exception:
-                            pass
+                            return None
                         return None
 
-                results = await asyncio.gather(*[_probe(d) for d in candidates], return_exceptions=True)
-                for r in results:
+                probe_tasks = [asyncio.create_task(_probe(d)) for d in candidates]
+                done, still_pending = await asyncio.wait(probe_tasks, timeout=probe_budget)
+                for t in done:
+                    try:
+                        r = t.result()
+                    except Exception:
+                        r = None
                     if r and isinstance(r, tuple):
                         active_vcs.append(r)
+                for t in still_pending:
+                    t.cancel()
 
         except Exception as e:
             logger.warning(f"Error in find_active_group_vcs for {self.session_id}: {e}")
+
+        elapsed = time.monotonic() - started
+        if active_vcs:
+            names = ", ".join(t for _, t, _ in active_vcs[:10])
+            logger.info(
+                f"[VC-SCAN] {self.session_id}: found {len(active_vcs)} active VC(s) "
+                f"in {elapsed:.2f}s -> {names}"
+            )
+        else:
+            logger.info(f"[VC-SCAN] {self.session_id}: no active VC found in {elapsed:.2f}s")
 
         return active_vcs
 
@@ -2118,22 +2154,32 @@ class UserBot:
 
         total_found = len(active_vcs)
         joined_set = getattr(self, "joined_vcs", set())
+        logger.info(
+            f"[VC-JOIN] {self.session_id}: {total_found} active VC(s) detected, "
+            f"joining all concurrently..."
+        )
 
         async def _join_one(chat_id, title, entity):
             if chat_id in joined_set:
                 if not hasattr(self, "joined_vc_titles") or self.joined_vc_titles is None:
                     self.joined_vc_titles = {}
                 self.joined_vc_titles.setdefault(chat_id, title)
+                logger.info(f"[VC-JOIN] {self.session_id}: already in VC {title} ({chat_id})")
                 return True
             try:
-                success, _ = await self.join_voice_chat(str(chat_id), pre_resolved_entity=entity)
+                success, msg = await self.join_voice_chat(str(chat_id), pre_resolved_entity=entity)
+                if success:
+                    logger.info(f"[VC-JOIN] {self.session_id}: joined VC {title} ({chat_id})")
+                else:
+                    logger.warning(f"[VC-JOIN] {self.session_id}: FAILED VC {title} ({chat_id}): {msg}")
                 return bool(success)
             except Exception as e:
-                logger.warning(f"Could not join VC in {title} ({chat_id}): {e}")
+                logger.warning(f"[VC-JOIN] {self.session_id}: error joining VC {title} ({chat_id}): {e}")
                 return False
 
         res_list = await asyncio.gather(*[_join_one(cid, t, ent) for cid, t, ent in active_vcs], return_exceptions=True)
         joined_count = sum(1 for r in res_list if r is True)
+        logger.info(f"[VC-JOIN] {self.session_id}: joined {joined_count}/{total_found} active VC(s)")
         return joined_count, total_found
 
     async def leave_voice_chat(self, chat_id: Optional[int] = None) -> tuple:
@@ -5154,6 +5200,7 @@ async def join_all_userbots_to_active_vcs(owner_id: Optional[int] = None) -> tup
     if not running_bots:
         return 0, 0, 0
 
+    logger.info(f"[VC-ALL] Scanning active VCs across {len(running_bots)} userbot(s) concurrently...")
     results = await asyncio.gather(
         *[b.join_all_active_group_vcs() for b in running_bots],
         return_exceptions=True
@@ -5166,6 +5213,10 @@ async def join_all_userbots_to_active_vcs(owner_id: Optional[int] = None) -> tup
             total_joined += r[0]
             total_found += r[1]
 
+    logger.info(
+        f"[VC-ALL] Done: {total_joined}/{total_found} active VC(s) joined "
+        f"across {len(running_bots)} userbot(s)"
+    )
     return total_joined, total_found, len(running_bots)
 
 
@@ -5204,6 +5255,7 @@ async def join_all_userbots_to_chat_vc(chat_id: Union[int, str], owner_id: Optio
     if not running_bots:
         return 0, 0, "No active userbots running."
 
+    logger.info(f"[VC-CHAT] Joining VC {chat_id} with {len(running_bots)} userbot(s) concurrently...")
     results = await asyncio.gather(
         *[b.join_voice_chat(str(chat_id)) for b in running_bots],
         return_exceptions=True
@@ -5216,4 +5268,5 @@ async def join_all_userbots_to_chat_vc(chat_id: Union[int, str], owner_id: Optio
             err = r[1]
             break
 
+    logger.info(f"[VC-CHAT] VC {chat_id}: {joined_count}/{len(running_bots)} userbot(s) joined")
     return joined_count, len(running_bots), err
