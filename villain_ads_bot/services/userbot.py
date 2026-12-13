@@ -1926,7 +1926,7 @@ class UserBot:
             join_method = None
             if PYTGCALLS_AVAILABLE and PyTgCalls is not None:
                 try:
-                    pytg = await asyncio.wait_for(self.get_pytgcalls(), timeout=4.0)
+                    pytg = await asyncio.wait_for(self.get_pytgcalls(), timeout=20.0)
                     if group_call and not isinstance(group_call, GroupCallDiscarded):
                         try:
                             bind_client = getattr(pytg._app, '_bind_client', None)
@@ -1947,11 +1947,15 @@ class UserBot:
                         try:
                             # Stream looped silence infinitely so Telegram never disconnects the WebRTC connection!
                             stream = MediaStream(silence_file, ffmpeg_parameters="-stream_loop -1")
-                            await asyncio.wait_for(self._safe_play(pytg, full_chat_id, stream), timeout=6.0)
+                            await asyncio.wait_for(self._safe_play(pytg, full_chat_id, stream), timeout=15.0)
                             joined = True
                             join_method = "PyTgCalls"
                         except Exception as join_err:
-                            logger.debug(f"Initial silence stream play note: {join_err}")
+                            logger.warning(
+                                f"[VC-JOIN] {self.session_id}: PyTgCalls play failed for "
+                                f"{full_chat_id} ({type(join_err).__name__}: {join_err}); "
+                                f"trying native MTProto fallback."
+                            )
                         if joined:
                             # Mute in background so join_voice_chat returns in <1s
                             self.is_muted = True
@@ -1965,19 +1969,25 @@ class UserBot:
             # 6. Fallback to native MTProto JoinGroupCallRequest
             if not joined:
                 last_err = None
-                for attempt in range(2):
+                # Resolve the "me" input peer once and reuse it across attempts.
+                my_input_peer = None
+                try:
+                    me = await self.client.get_me()
+                    my_input_peer = await self.client.get_input_entity(me)
+                except Exception:
+                    try:
+                        my_input_peer = await self.client.get_input_entity('me')
+                    except Exception:
+                        my_input_peer = None
+
+                for attempt in range(3):
                     random_ssrc = random.randint(100000, 999999999)
                     try:
-                        params_json = f'{{"transport":{{"webrtc":true}},"muted":true,"video_stopped":true,"ssrc":{random_ssrc}}}'
-                        my_input_peer = None
-                        try:
-                            me = await self.client.get_me()
-                            my_input_peer = await self.client.get_input_entity(me)
-                        except Exception:
-                            try:
-                                my_input_peer = await self.client.get_input_entity('me')
-                            except Exception:
-                                pass
+                        # Canonical "lurker" join payload understood by Telegram's
+                        # SFU (same shape pytgcalls / tgvc-userbot send). It joins
+                        # the call without a real WebRTC handshake so the bot stays
+                        # as a silent participant.
+                        params_json = '{"transport":{"webrtc":true},"ssrc":%d}' % random_ssrc
                         await self.client(JoinGroupCallRequest(
                             call=InputGroupCall(
                                 id=group_call.id,
@@ -1985,7 +1995,8 @@ class UserBot:
                             ),
                             join_as=my_input_peer or await self.client.get_input_entity('me'),
                             params=DataJSON(data=params_json),
-                            muted=True
+                            muted=True,
+                            video_stopped=True,
                         ))
                         joined = True
                         join_method = "native MTProto"
@@ -1999,6 +2010,7 @@ class UserBot:
                             continue
                         elif "already" in err_str or "participant" in err_str:
                             joined = True
+                            join_method = "native MTProto"
                             break
                         else:
                             break
@@ -2155,11 +2167,28 @@ class UserBot:
 
         async def _join_one(chat_id, title, entity):
             if chat_id in joined_set:
-                if not hasattr(self, "joined_vc_titles") or self.joined_vc_titles is None:
-                    self.joined_vc_titles = {}
-                self.joined_vc_titles.setdefault(chat_id, title)
-                logger.info(f"[VC-JOIN] {self.session_id}: already in VC {title} ({chat_id})")
-                return True
+                # Verify we are STILL connected to this call before skipping it.
+                # A stale entry (e.g. Telegram dropped us, or the call was
+                # re-created) must not silently block a real re-join, otherwise
+                # auto-join reports success while the bot is not actually in VC.
+                still_connected = None
+                try:
+                    pytg = self.pytgcalls_client
+                    if pytg is not None and hasattr(pytg, "_binding"):
+                        active_calls = await pytg._binding.calls()
+                        still_connected = chat_id in active_calls
+                except Exception as verify_err:
+                    logger.debug(f"[VC-JOIN] {self.session_id}: could not verify VC membership for {chat_id}: {verify_err}")
+
+                if still_connected is not False:
+                    if not hasattr(self, "joined_vc_titles") or self.joined_vc_titles is None:
+                        self.joined_vc_titles = {}
+                    self.joined_vc_titles.setdefault(chat_id, title)
+                    logger.info(f"[VC-JOIN] {self.session_id}: already in VC {title} ({chat_id})")
+                    return True
+                # Stale entry -> drop it and fall through to a fresh join.
+                logger.warning(f"[VC-JOIN] {self.session_id}: stale VC entry for {title} ({chat_id}); re-joining.")
+                self.joined_vcs.discard(chat_id)
             try:
                 success, msg = await self.join_voice_chat(str(chat_id), pre_resolved_entity=entity)
                 if success:
@@ -2532,7 +2561,21 @@ class UserBot:
                     except Exception as reg_err:
                         logger.warning(f"Could not register on_stream_end listener: {reg_err}")
 
-                await self.pytgcalls_client.start()
+                try:
+                    await self.pytgcalls_client.start()
+                except BaseException:
+                    # PyTgCalls flips its internal "running" flag at the very
+                    # start of start(), so a client that raises (or, more
+                    # commonly, is cancelled by a short join timeout) can NEVER
+                    # be started again. Keeping it around poisoned every later
+                    # VC join in this process. Drop it so the next call builds
+                    # a fresh, working client instead.
+                    logger.warning(
+                        f"PyTgCalls initialization failed for {self.session_id}; "
+                        f"discarding the half-initialised client so the next VC join retries."
+                    )
+                    self.pytgcalls_client = None
+                    raise
         return self.pytgcalls_client
 
     async def _prepopulate_pytgcalls_cache(self, pytg, chat_id):
@@ -3306,7 +3349,24 @@ class UserBot:
                 
             # Register event handlers
             self._register_handlers()
-            
+
+            # Pre-warm PyTgCalls in the background. Building + starting the
+            # client is the slow part (it may even do an online version check),
+            # and doing it lazily inside a VC join used to race against the join
+            # timeout, leaving a half-initialised client behind. Warming it up
+            # here means the first (and every) VC join gets an already-running
+            # client instantly.
+            if PYTGCALLS_AVAILABLE and PyTgCalls is not None:
+                async def _prewarm_pytgcalls():
+                    try:
+                        await self.get_pytgcalls()
+                        logger.info(f"Userbot {self.session_id}: PyTgCalls pre-warmed and ready for VC.")
+                    except Exception as prewarm_err:
+                        logger.warning(f"Userbot {self.session_id}: PyTgCalls pre-warm failed: {prewarm_err}")
+                t_prewarm = asyncio.create_task(_prewarm_pytgcalls())
+                self.bg_tasks.add(t_prewarm)
+                t_prewarm.add_done_callback(self.bg_tasks.discard)
+
             # Launch broadcast loop
             self.broadcast_task = asyncio.create_task(self.broadcast_loop())
             self.autochat_task = asyncio.create_task(self.autochat_loop())
