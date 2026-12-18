@@ -66,6 +66,16 @@ def normalize_or_convert_session(file_path: str) -> bool:
                 return False
             cur.execute("PRAGMA table_info(sessions)")
             cols = [r[1] for r in cur.fetchall()]
+
+            # Ensure Telethon 'version' table exists with 'version' column
+            if "server_address" in cols:
+                cur.execute("PRAGMA table_info(version)")
+                v_cols = [r[1] for r in cur.fetchall()]
+                if "version" not in v_cols:
+                    cur.execute("DROP TABLE IF EXISTS version")
+                    cur.execute("CREATE TABLE version (version integer primary key)")
+                    cur.execute(f"INSERT INTO version VALUES ({CURRENT_VERSION})")
+                    conn.commit()
             
             # Detect Pyrogram session (has auth_key and dc_id but missing server_address)
             if "dc_id" in cols and "auth_key" in cols and "server_address" not in cols:
