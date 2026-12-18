@@ -10,7 +10,7 @@ def create_default_user(user_id: int) -> Dict[str, Any]:
         "user_id": user_id,
         "language": None,          # Selected on first /start
         "tos_accepted": False,      # Agreement to terms
-        "allowed_slots": 1,         # Freemium model: 1 free ID
+        "allowed_slots": 20,        # Default 20 free slots for everyone
         "wallet_balance": 0.0,      # Wallet balance in INR
         "referred_by": None,        # Referrer User ID
         "is_banned": False          # Banned status

@@ -993,7 +993,7 @@ def get_allowed_slots(user_id: int) -> int:
     subs = user.get("subscriptions", [])
     active_subs = []
     # "allowed_slots" already contains the free slot + every gifted slot.
-    total_slots = int(user.get("allowed_slots", 1) or 1)
+    total_slots = max(20, int(user.get("allowed_slots", 20) or 20))
     unlimited = False
 
     for sub in subs:

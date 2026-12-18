@@ -4482,7 +4482,7 @@ async def process_admin_usr_search(event, search_query: str, action: str):
                 "username": None,
                 "first_name": "User",
                 "last_name": "",
-                "allowed_slots": 1,
+                "allowed_slots": 20,
                 "wallet_balance": 0.0,
                 "tos_accepted": True
             }
