@@ -138,7 +138,17 @@ async def cleanup_loop():
     import gc
     while True:
         try:
-            # 1. Force Python Garbage Collection to reduce RAM usage on VPS
+            # 1. Drop stale groups_cache from idle userbots to keep RAM low on 1 GB containers
+            now = time.time()
+            try:
+                for _bot in set(userbot_manager._running_bots.values()):
+                    if _bot and getattr(_bot, "groups_cache", None) and (now - getattr(_bot, "groups_cache_time", 0.0) > 600):
+                        _bot.groups_cache = None
+                        _bot.groups_cache_time = 0.0
+            except Exception:
+                pass
+
+            # 2. Force Python Garbage Collection to reduce RAM usage on VPS
             gc.collect()
             
             # 2. Disk Space Cleanup: delete old media from the downloads and
@@ -496,6 +506,57 @@ async def main():
     t3 = asyncio.create_task(resilient_task(cleanup_loop, "cleanup_loop"))
     background_tasks.add(t3)
     t3.add_done_callback(background_tasks.discard)
+
+    # Event-loop responsiveness watchdog (OS thread + async heartbeat).
+    # If the asyncio event loop deadlocks/freezes (e.g. after 3-4h uptime), the
+    # daemon thread still runs and exits with code 1 so Railway restarts the container.
+    import threading
+    import time as _time
+    _watchdog_timeout = max(60, int(os.getenv("WATCHDOG_TIMEOUT", "120") or "120"))
+    _watchdog_state = {
+        "last_beat": _time.monotonic(),
+        "started_at": _time.monotonic(),
+        "running": True,
+    }
+
+    async def _loop_heartbeat():
+        _tick = 0
+        while _watchdog_state["running"]:
+            _watchdog_state["last_beat"] = _time.monotonic()
+            _tick += 1
+            if _tick % 30 == 0:  # Log compact heartbeat every ~5 minutes
+                uptime_m = int((_time.monotonic() - _watchdog_state["started_at"]) / 60)
+                active_n = len([b for b in set(userbot_manager._running_bots.values()) if getattr(b, "is_running", False)])
+                ram_str = ""
+                try:
+                    import psutil
+                    rss_mb = psutil.Process(os.getpid()).memory_info().rss / (1024 * 1024)
+                    ram_str = f" | RAM={rss_mb:.1f}MB"
+                except Exception:
+                    pass
+                print(f"[HEARTBEAT] alive | uptime={uptime_m}m | active_bots={active_n}{ram_str}", flush=True)
+            await asyncio.sleep(10)
+
+    def _os_watchdog_thread():
+        while _watchdog_state["running"]:
+            _time.sleep(15)
+            if not _watchdog_state["running"]:
+                break
+            lag = _time.monotonic() - _watchdog_state["last_beat"]
+            if lag > _watchdog_timeout:
+                print(
+                    f"[CRITICAL] Event loop unresponsive for {lag:.1f}s (limit={_watchdog_timeout}s). "
+                    f"Exiting with code 1 for automatic restart!",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                os._exit(1)
+
+    t_hb = asyncio.create_task(resilient_task(_loop_heartbeat, "loop_heartbeat"))
+    background_tasks.add(t_hb)
+    t_hb.add_done_callback(background_tasks.discard)
+    _wd_thread = threading.Thread(target=_os_watchdog_thread, name="event-loop-watchdog", daemon=True)
+    _wd_thread.start()
     
     # Auto mirror the proxy drop channel into the owner's own channel.
     # The drop channel posts every 30 minutes, so every 10 minutes is enough.
@@ -539,6 +600,12 @@ async def main():
                 logger.error(f"Bot disconnected due to error: {e}. Retrying in 5 seconds...")
                 await asyncio.sleep(5)
     finally:
+        # Disarm watchdog during graceful shutdown
+        try:
+            _watchdog_state["running"] = False
+        except Exception:
+            pass
+
         # Stop HTTP server if running
         if http_runner:
             try:

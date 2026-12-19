@@ -602,15 +602,20 @@ async def get_peer_from_link(client: TelegramClient, link: str):
         c_id = int(link_clean)
         for candidate in (c_id, int(f"-100{abs(c_id)}")):
             try:
-                ent = await client.get_entity(candidate)
+                ent = await asyncio.wait_for(client.get_entity(candidate), timeout=15.0)
                 if ent:
                     return ent
             except Exception:
                 pass
         try:
-            async for dialog in client.iter_dialogs(limit=500):
-                if dialog.id in (c_id, int(f"-100{abs(c_id)}")):
-                    return dialog.entity
+            async def _scan_num():
+                async for dialog in client.iter_dialogs(limit=200):
+                    if dialog.id in (c_id, int(f"-100{abs(c_id)}")):
+                        return dialog.entity
+                return None
+            found = await asyncio.wait_for(_scan_num(), timeout=15.0)
+            if found:
+                return found
         except Exception:
             pass
 
@@ -620,15 +625,20 @@ async def get_peer_from_link(client: TelegramClient, link: str):
         raw_cid = int(c_match.group(1))
         for candidate in (int(f"-100{raw_cid}"), raw_cid, -raw_cid):
             try:
-                ent = await client.get_entity(candidate)
+                ent = await asyncio.wait_for(client.get_entity(candidate), timeout=15.0)
                 if ent:
                     return ent
             except Exception:
                 pass
         try:
-            async for dialog in client.iter_dialogs(limit=500):
-                if dialog.id in (int(f"-100{raw_cid}"), raw_cid, -raw_cid):
-                    return dialog.entity
+            async def _scan_internal():
+                async for dialog in client.iter_dialogs(limit=200):
+                    if dialog.id in (int(f"-100{raw_cid}"), raw_cid, -raw_cid):
+                        return dialog.entity
+                return None
+            found = await asyncio.wait_for(_scan_internal(), timeout=15.0)
+            if found:
+                return found
         except Exception:
             pass
 
@@ -649,28 +659,29 @@ async def get_peer_from_link(client: TelegramClient, link: str):
         invite_info = None
         # First, check the invite
         try:
-            invite_info = await client(CheckChatInviteRequest(hash_val))
+            invite_info = await asyncio.wait_for(client(CheckChatInviteRequest(hash_val)), timeout=15.0)
             if isinstance(invite_info, ChatInviteAlready):
                 try:
-                    return await client.get_entity(invite_info.chat)
+                    return await asyncio.wait_for(client.get_entity(invite_info.chat), timeout=15.0)
                 except Exception:
                     return invite_info.chat
         except UserAlreadyParticipantError:
             pass
         except (InviteHashExpiredError, InviteHashInvalidError) as e_chk:
-            # Dead invite (expired/invalid). There is nothing to join, so stop
-            # here instead of retrying and spamming warnings on every resolve.
             logger.debug(f"Invite link unusable for hash {hash_val}: {e_chk}")
             return None
         except Exception as e_chk:
+            if _flood_wait_seconds(e_chk):
+                logger.warning(f"FloodWait checking invite {hash_val}: {e_chk}")
+                return None
             logger.warning(f"CheckChatInviteRequest error for hash {hash_val}: {e_chk}")
 
         # If not already returned, try importing/joining the invite
         try:
-            updates = await client(ImportChatInviteRequest(hash_val))
+            updates = await asyncio.wait_for(client(ImportChatInviteRequest(hash_val)), timeout=15.0)
             if updates and hasattr(updates, 'chats') and updates.chats:
                 try:
-                    return await client.get_entity(updates.chats[0])
+                    return await asyncio.wait_for(client.get_entity(updates.chats[0]), timeout=15.0)
                 except Exception:
                     return updates.chats[0]
         except UserAlreadyParticipantError:
@@ -681,14 +692,17 @@ async def get_peer_from_link(client: TelegramClient, link: str):
             logger.debug(f"Invite link unusable for hash {hash_val}: {e_imp}")
             return None
         except Exception as e_imp:
+            if _flood_wait_seconds(e_imp):
+                logger.warning(f"FloodWait importing invite {hash_val}: {e_imp}")
+                return None
             logger.warning(f"ImportChatInviteRequest error for hash {hash_val}: {e_imp}")
 
         # Re-check if invite now returns ChatInviteAlready or ChatInvite with title
         try:
-            recheck = await client(CheckChatInviteRequest(hash_val))
+            recheck = await asyncio.wait_for(client(CheckChatInviteRequest(hash_val)), timeout=15.0)
             if isinstance(recheck, ChatInviteAlready):
                 try:
-                    return await client.get_entity(recheck.chat)
+                    return await asyncio.wait_for(client.get_entity(recheck.chat), timeout=15.0)
                 except Exception:
                     return recheck.chat
             elif not invite_info and hasattr(recheck, "title"):
@@ -701,10 +715,15 @@ async def get_peer_from_link(client: TelegramClient, link: str):
         if target_title:
             target_norm = target_title.strip().lower()
             try:
-                async for dialog in client.iter_dialogs(limit=500):
-                    d_name = (dialog.name or getattr(dialog.entity, "title", "") or "").strip().lower()
-                    if d_name and (d_name == target_norm or target_norm == d_name):
-                        return dialog.entity
+                async def _scan_title():
+                    async for dialog in client.iter_dialogs(limit=200):
+                        d_name = (dialog.name or getattr(dialog.entity, "title", "") or "").strip().lower()
+                        if d_name and d_name == target_norm:
+                            return dialog.entity
+                    return None
+                found = await asyncio.wait_for(_scan_title(), timeout=15.0)
+                if found:
+                    return found
             except Exception:
                 pass
 
@@ -720,18 +739,27 @@ async def get_peer_from_link(client: TelegramClient, link: str):
 
     if username and username.lower() not in ("joinchat", "c", "addstickers", "share"):
         try:
-            # Join public channel if not member
+            # Resolve first if already accessible, only join if needed
             try:
-                await client(JoinChannelRequest(username))
-            except Exception:
-                pass
-            return await client.get_entity(username)
+                return await asyncio.wait_for(client.get_entity(username), timeout=15.0)
+            except Exception as e_first:
+                if _flood_wait_seconds(e_first):
+                    logger.warning(f"FloodWait resolving public target {username}: {e_first}")
+                    return None
+            try:
+                await asyncio.wait_for(client(JoinChannelRequest(username)), timeout=15.0)
+            except Exception as e_join:
+                if _flood_wait_seconds(e_join):
+                    logger.warning(f"FloodWait joining public target {username}: {e_join}")
+                    return None
+            return await asyncio.wait_for(client.get_entity(username), timeout=15.0)
         except Exception as e:
             logger.warning(f"Failed to get entity for public target {username}: {e}")
 
     return None
 
 async def join_vc_by_link(client: TelegramClient, link: str) -> tuple:
+
     """
     Joins a channel/group from a link and joins its active voice chat.
     Returns (success: bool, message: str)
@@ -1663,6 +1691,7 @@ class UserBot:
         self._welcomed_cache: Set[int] = set()
         self.groups_cache = None
         self.groups_cache_time = 0.0
+        self._consecutive_timeouts = 0
         # Only ONE broadcast round may run per account. Without this the
         # background loop and the manual "Broadcast Now" posted every message
         # twice and doubled the flood pressure.
@@ -2301,7 +2330,7 @@ class UserBot:
         try:
             async with _dialog_fetch_semaphore:
                 dialogs = await asyncio.wait_for(
-                    self.client.get_dialogs(limit=None), timeout=60.0
+                    self.client.get_dialogs(limit=200), timeout=15.0
                 )
         except Exception as e:
             logger.error(f"leave_all_groups: could not fetch dialogs for {self.session_id}: {e}")
@@ -3047,35 +3076,63 @@ class UserBot:
             try:
                 logger.info(f"Fetching dialogs for userbot {self.session_id} to refresh groups cache...")
                 async with _dialog_fetch_semaphore:
-                    dialogs = await asyncio.wait_for(self.client.get_dialogs(limit=None), timeout=30.0)
+                    dialogs = await asyncio.wait_for(self.client.get_dialogs(limit=200), timeout=15.0)
+                self._consecutive_timeouts = 0
                 # Only include actual groups (basic groups and supergroups/megagroups).
                 # Broadcast channels MUST NEVER be included.
-                valid_groups = []
-                for d in dialogs:
-                    if d.is_group and not getattr(d.entity, "broadcast", False):
-                        valid_groups.append(d)
+                valid_groups = [
+                    d for d in dialogs
+                    if d.is_group and not getattr(d.entity, "broadcast", False)
+                ]
+                user_count = sum(1 for d in dialogs if d.is_user)
+                del dialogs
                 self.groups_cache = valid_groups
                 self.groups_cache_time = current_time
-                
-                # Update DB stats concurrently
+
+                # Update DB stats
                 sess_data = database.get_session(self.session_id)
                 if sess_data:
                     sess_data.setdefault("stats", {})["group_count"] = len(self.groups_cache)
-                    sess_data["stats"]["user_count"] = sum(1 for d in dialogs if d.is_user)
+                    sess_data["stats"]["user_count"] = user_count
                     database.save_session(sess_data)
             except Exception as e:
-                logger.error(f"Error fetching dialogs for userbot {self.session_id}: {e}")
-                if "database disk image is malformed" in str(e).lower():
-                    logger.error(f"SQLite DB corrupted for {self.session_id}. Removing from MongoDB to force re-login.")
-                    sess_data = database.get_session(self.session_id)
-                    if sess_data and "session_bytes" in sess_data:
-                        del sess_data["session_bytes"]
-                        sess_data["status"] = "stopped"
-                        database.save_session(sess_data)
-                    try:
-                        os.remove(sess_data.get("session_file") or f"user_data/{self.me_id}/sessions/{self.session_id}.session")
-                    except Exception:
-                        pass
+                err_name = type(e).__name__
+                err_low = str(e).lower()
+                logger.error(f"Error fetching dialogs for userbot {self.session_id}: {err_name}: {e}")
+                # Immediately clean up permanently dead/banned/revoked sessions
+                if err_name in (
+                    "AuthKeyUnregisteredError",
+                    "UserDeactivatedError",
+                    "UserDeactivatedBanError",
+                    "SessionRevokedError",
+                    "AuthKeyDuplicatedError",
+                ) or "database disk image is malformed" in err_low:
+                    logger.error(f"Dead/corrupted session detected for {self.session_id} ({err_name}). Cleaning up...")
+                    if "database disk image is malformed" in err_low:
+                        sess_data = database.get_session(self.session_id)
+                        if sess_data and "session_bytes" in sess_data:
+                            del sess_data["session_bytes"]
+                            sess_data["status"] = "stopped"
+                            database.save_session(sess_data)
+                        try:
+                            os.remove(sess_data.get("session_file") or f"user_data/{self.me_id}/sessions/{self.session_id}.session")
+                        except Exception:
+                            pass
+                    self.groups_cache = None
+                    asyncio.create_task(self._mark_unauthorized_and_cleanup(f"Dead session ({err_name})"))
+                    return []
+                # Track repeated timeouts so a stuck userbot does not retry endlessly
+                if isinstance(e, (asyncio.TimeoutError, TimeoutError)) or "timeout" in err_low:
+                    self._consecutive_timeouts = getattr(self, "_consecutive_timeouts", 0) + 1
+                    if self._consecutive_timeouts >= 5:
+                        logger.error(
+                            f"Userbot {self.session_id} hit {self._consecutive_timeouts} consecutive dialog timeouts. "
+                            f"Disconnecting to protect event loop and RAM."
+                        )
+                        self.groups_cache = None
+                        self._consecutive_timeouts = 0
+                        asyncio.create_task(self.stop(preserve_status=False))
+                        return []
                 if not self.groups_cache:
                     self.groups_cache = []
         return self.groups_cache
@@ -3350,13 +3407,13 @@ class UserBot:
             # Register event handlers
             self._register_handlers()
 
-            # Pre-warm PyTgCalls in the background. Building + starting the
-            # client is the slow part (it may even do an online version check),
-            # and doing it lazily inside a VC join used to race against the join
-            # timeout, leaving a half-initialised client behind. Warming it up
-            # here means the first (and every) VC join gets an already-running
-            # client instantly.
-            if PYTGCALLS_AVAILABLE and PyTgCalls is not None:
+            # Lazy PyTgCalls init by default to save RAM & background threads on 1 GB containers.
+            # Set PREWARM_PYTGCALLS=1 to opt back into eager startup pre-warming.
+            if (
+                PYTGCALLS_AVAILABLE
+                and PyTgCalls is not None
+                and os.getenv("PREWARM_PYTGCALLS", "").strip().lower() in ("1", "true", "yes")
+            ):
                 async def _prewarm_pytgcalls():
                     try:
                         await self.get_pytgcalls()
@@ -3550,6 +3607,10 @@ class UserBot:
             self.pytgcalls_client = None
             
         self.current_vc_chat_id = None
+        self.groups_cache = None
+        self.groups_cache_time = 0.0
+        if hasattr(self, "_welcomed_cache") and self._welcomed_cache:
+            self._welcomed_cache.clear()
             
         sess_data = database.get_session(self.session_id)
         if sess_data:
