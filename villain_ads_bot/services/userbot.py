@@ -1776,6 +1776,7 @@ class UserBot:
         sess_data = database.get_session(self.session_id)
         if sess_data:
             sess_data["status"] = "unauthorized"
+            sess_data["desired_running"] = False
             sess_data["last_error"] = reason
             database.save_session(sess_data)
                     
@@ -3433,8 +3434,9 @@ class UserBot:
             self.bg_tasks.add(self.watchdog_task)
             self.watchdog_task.add_done_callback(self.bg_tasks.discard)
             
-            # Update status
+            # Update status & persist desired state so redeploys resume running bots automatically
             sess_data["status"] = "running"
+            sess_data["desired_running"] = True
                 
             # Read session file into bytes to back up
             if os.path.exists(session_file):
@@ -3616,6 +3618,7 @@ class UserBot:
         if sess_data:
             if not preserve_status:
                 sess_data["status"] = "stopped"
+                sess_data["desired_running"] = False
             
             # Try to restore profile branding before disconnecting
             if self.client and self.client.is_connected():
