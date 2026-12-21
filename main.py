@@ -526,15 +526,31 @@ async def main():
             _tick += 1
             if _tick % 30 == 0:  # Log compact heartbeat every ~5 minutes
                 uptime_m = int((_time.monotonic() - _watchdog_state["started_at"]) / 60)
-                active_n = len([b for b in set(userbot_manager._running_bots.values()) if getattr(b, "is_running", False)])
+                unique_bots = list(set(userbot_manager._running_bots.values()))
+                active_n = len([b for b in unique_bots if getattr(b, "is_running", False)])
+                pytg_n = len([b for b in unique_bots if getattr(b, "pytgcalls_client", None) is not None])
+                tasks_n = len(asyncio.all_tasks())
                 ram_str = ""
+                diag_str = ""
                 try:
                     import psutil
                     rss_mb = psutil.Process(os.getpid()).memory_info().rss / (1024 * 1024)
                     ram_str = f" | RAM={rss_mb:.1f}MB"
+                    if rss_mb > 600:
+                        import gc as _gc
+                        from collections import Counter as _Counter
+                        objs = _gc.get_objects()
+                        top = _Counter(type(o).__name__ for o in objs).most_common(5)
+                        top_fmt = ", ".join(f"{k}={v}" for k, v in top)
+                        diag_str = f" | objs={len(objs)} | top=[{top_fmt}]"
+                        del objs
                 except Exception:
                     pass
-                print(f"[HEARTBEAT] alive | uptime={uptime_m}m | active_bots={active_n}{ram_str}", flush=True)
+                print(
+                    f"[HEARTBEAT] alive | uptime={uptime_m}m | active_bots={active_n}"
+                    f" | pytg={pytg_n} | tasks={tasks_n}{ram_str}{diag_str}",
+                    flush=True,
+                )
             await asyncio.sleep(10)
 
     def _os_watchdog_thread():

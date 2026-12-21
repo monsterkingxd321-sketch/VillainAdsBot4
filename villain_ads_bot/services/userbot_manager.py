@@ -269,7 +269,7 @@ async def start_all_running_bots():
             )
         )
     ]
-    sem = asyncio.Semaphore(4)
+    sem = asyncio.Semaphore(2)
     running_count = 0
 
     async def _resume_one(s):
@@ -285,8 +285,8 @@ async def start_all_running_bots():
                 success = await start_userbot(session_id)
                 if success:
                     running_count += 1
-                # Brief yield so main bot /start & button callbacks always stay instant
-                await asyncio.sleep(0.15)
+                # Yield so main bot /start, callbacks, and event loop stay responsive
+                await asyncio.sleep(0.6)
             except Exception as e:
                 logger.error(f"Error resuming userbot {session_id} on startup: {e}")
 

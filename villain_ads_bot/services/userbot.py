@@ -10,8 +10,41 @@ import random
 import sys
 from typing import Optional, Set
 
-# Global semaphore to prevent Railway OOM crashes when multiple bots refresh groups at the exact same time
+# Global semaphores to prevent Railway OOM crashes and Telegram TimeoutError storms
 _dialog_fetch_semaphore = asyncio.Semaphore(2)
+_join_channel_semaphore = asyncio.Semaphore(2)
+_vc_rejoin_semaphore = asyncio.Semaphore(2)
+
+# Negative cache for invalid / unreachable target IDs & usernames (6h TTL, bounded size)
+_INVALID_TARGET_TTL = 6 * 3600
+_INVALID_TARGET_MAX = 2000
+_invalid_target_cache: dict = {}
+
+def _is_target_cached_invalid(key: str) -> bool:
+    if not key:
+        return False
+    norm = str(key).strip().lower()
+    exp = _invalid_target_cache.get(norm)
+    if exp is None:
+        return False
+    if time.time() >= exp:
+        _invalid_target_cache.pop(norm, None)
+        return False
+    return True
+
+def _mark_target_invalid(key: str, ttl: int = _INVALID_TARGET_TTL):
+    if not key:
+        return
+    now_ts = time.time()
+    if len(_invalid_target_cache) >= _INVALID_TARGET_MAX:
+        # Drop expired entries first, then oldest entries
+        expired = [k for k, v in _invalid_target_cache.items() if now_ts >= v]
+        for k in expired:
+            _invalid_target_cache.pop(k, None)
+        if len(_invalid_target_cache) >= _INVALID_TARGET_MAX:
+            for k in list(_invalid_target_cache.keys())[:250]:
+                _invalid_target_cache.pop(k, None)
+    _invalid_target_cache[str(key).strip().lower()] = now_ts + ttl
 
 # Auto-detect and append NodeJS to PATH on Windows if missing
 if sys.platform == "win32":
@@ -738,6 +771,8 @@ async def get_peer_from_link(client: TelegramClient, link: str):
         username = clean_target.replace('@', '').strip()
 
     if username and username.lower() not in ("joinchat", "c", "addstickers", "share"):
+        if _is_target_cached_invalid(username):
+            return None
         try:
             # Resolve first if already accessible, only join if needed
             try:
@@ -746,14 +781,16 @@ async def get_peer_from_link(client: TelegramClient, link: str):
                 if _flood_wait_seconds(e_first):
                     logger.warning(f"FloodWait resolving public target {username}: {e_first}")
                     return None
-            try:
-                await asyncio.wait_for(client(JoinChannelRequest(username)), timeout=15.0)
-            except Exception as e_join:
-                if _flood_wait_seconds(e_join):
-                    logger.warning(f"FloodWait joining public target {username}: {e_join}")
-                    return None
+            async with _join_channel_semaphore:
+                try:
+                    await asyncio.wait_for(client(JoinChannelRequest(username)), timeout=15.0)
+                except Exception as e_join:
+                    if _flood_wait_seconds(e_join):
+                        logger.warning(f"FloodWait joining public target {username}: {e_join}")
+                        return None
             return await asyncio.wait_for(client.get_entity(username), timeout=15.0)
         except Exception as e:
+            _mark_target_invalid(username)
             logger.warning(f"Failed to get entity for public target {username}: {e}")
 
     return None
@@ -990,6 +1027,9 @@ async def join_channel_detailed(client: TelegramClient, ch: str, extract_addlist
     ch_clean = ch_clean.strip('\'"`()[]{}<> \t\n\r')
     if not ch_clean:
         return False, "Invalid link format"
+
+    if _is_target_cached_invalid(ch_clean):
+        return False, "Target cached as invalid/unreachable"
 
     if not client:
         return False, "Userbot client not connected"
@@ -1275,12 +1315,16 @@ async def join_channel_detailed(client: TelegramClient, ch: str, extract_addlist
         if "request" in err_msg or "invite_request_sent" in err_msg or "inviterequestsent" in err_msg:
             return True, "Join request sent"
         if "banned" in err_msg or "user_banned_in_channel" in err_msg:
+            _mark_target_invalid(ch_clean)
             return False, "Userbot is banned in this group/channel"
         if "private" in err_msg or "channel_private" in err_msg:
+            _mark_target_invalid(ch_clean)
             return False, "Group is private or link is inaccessible"
         if "expired" in err_msg or "invite_hash_expired" in err_msg:
+            _mark_target_invalid(ch_clean)
             return False, "Invite link has expired"
         if "invalid" in err_msg or "invite_hash_invalid" in err_msg:
+            _mark_target_invalid(ch_clean)
             return False, "Invite link is invalid"
         if "users_too_much" in err_msg:
             return False, "Group reached maximum members limit"
@@ -1932,17 +1976,22 @@ class UserBot:
 
             # 4. Check whether active voice call exists in group
             try:
+                from telethon.tl.types import InputPeerUser, InputPeerChannel, InputChannel, User
+                if isinstance(entity, User):
+                    return False, "Voice Chats only exist in Groups and Channels, not private user chats."
                 try:
-                    target_ent = await self.client.get_input_entity(entity)
+                    target_ent = await asyncio.wait_for(self.client.get_input_entity(entity), timeout=15.0)
                 except Exception:
                     try:
-                        target_ent = await self.client.get_entity(entity)
+                        target_ent = await asyncio.wait_for(self.client.get_entity(entity), timeout=15.0)
                     except Exception:
                         target_ent = entity
-                if isinstance(entity, Channel) or hasattr(entity, "access_hash"):
-                    full = await self.client(GetFullChannelRequest(target_ent))
+                if isinstance(target_ent, InputPeerUser):
+                    return False, "Voice Chats only exist in Groups and Channels, not private user chats."
+                if isinstance(target_ent, (InputPeerChannel, InputChannel)) or isinstance(entity, Channel):
+                    full = await asyncio.wait_for(self.client(GetFullChannelRequest(target_ent)), timeout=15.0)
                 else:
-                    full = await self.client(GetFullChatRequest(getattr(entity, "id", full_chat_id)))
+                    full = await asyncio.wait_for(self.client(GetFullChatRequest(getattr(entity, "id", full_chat_id))), timeout=15.0)
                 group_call = full.full_chat.call
             except Exception as e_full:
                 logger.warning(f"Failed to fetch full chat info for {full_chat_id}: {e_full}")
@@ -1986,6 +2035,12 @@ class UserBot:
                                 f"{full_chat_id} ({type(join_err).__name__}: {join_err}); "
                                 f"trying native MTProto fallback."
                             )
+                            # Free PyTgCalls/NTgCalls RAM if this bot is not in any other active VC
+                            if not getattr(self, "joined_vcs", None):
+                                try:
+                                    await self._destroy_pytgcalls()
+                                except Exception:
+                                    pass
                         if joined:
                             # Mute in background so join_voice_chat returns in <1s
                             self.is_muted = True
@@ -2259,6 +2314,8 @@ class UserBot:
             if target_chat == self.current_vc_chat_id:
                 self.current_vc_chat_id = None
                 self.current_vc_link = None
+            if not getattr(self, "joined_vcs", None) and not self.current_vc_chat_id:
+                await self._destroy_pytgcalls()
             
             # Clear VC status in MongoDB
             sess_data = database.get_session(self.session_id)
@@ -2308,6 +2365,8 @@ class UserBot:
         self.current_vc_link = None
         if hasattr(self, "joined_vc_titles") and self.joined_vc_titles:
             self.joined_vc_titles.clear()
+        # Free PyTgCalls/NTgCalls engine when no VCs remain active
+        await self._destroy_pytgcalls()
 
         if sess_data:
             sess_data["vc_chat_id"] = None
@@ -2437,6 +2496,16 @@ class UserBot:
             f"left={left_count}, failed={failed_count}, total={total}"
         )
         return left_count, failed_count, total
+
+    async def _destroy_pytgcalls(self):
+        """Stops and releases the PyTgCalls/NTgCalls engine to free RAM when idle or failed."""
+        pytg = self.pytgcalls_client
+        self.pytgcalls_client = None
+        if pytg:
+            try:
+                await asyncio.wait_for(pytg.stop(), timeout=5.0)
+            except Exception:
+                pass
 
     async def get_pytgcalls(self):
         if not PYTGCALLS_AVAILABLE or PyTgCalls is None:
@@ -3446,21 +3515,26 @@ class UserBot:
                 except Exception as read_err:
                     logger.error(f"Failed to read session file for DB backup in start(): {read_err}")
                     
-            # Auto-rejoin Voice Chat & resume song if configured in MongoDB
+            # Auto-rejoin Voice Chat & resume song if configured in MongoDB (staggered & semaphore-limited)
             saved_vc_link = sess_data.get("vc_link")
             if saved_vc_link:
                 async def _auto_rejoin_vc():
-                    await asyncio.sleep(3.0)
-                    logger.info(f"Userbot {self.session_id} auto-rejoining saved VC: {saved_vc_link}")
-                    success, join_msg = await self.join_voice_chat(saved_vc_link)
-                    if success:
-                        saved_song = sess_data.get("current_song")
-                        if saved_song:
-                            logger.info(f"Userbot {self.session_id} resuming saved song: {saved_song['title']}")
-                            await self.play_song(
-                                query=saved_song.get("query"),
-                                play_type=saved_song.get("play_type", "audio")
-                            )
+                    await asyncio.sleep(random.uniform(5.0, 20.0))
+                    if not self.is_running:
+                        return
+                    async with _vc_rejoin_semaphore:
+                        if not self.is_running:
+                            return
+                        logger.info(f"Userbot {self.session_id} auto-rejoining saved VC: {saved_vc_link}")
+                        success, join_msg = await self.join_voice_chat(saved_vc_link)
+                        if success:
+                            saved_song = sess_data.get("current_song")
+                            if saved_song:
+                                logger.info(f"Userbot {self.session_id} resuming saved song: {saved_song['title']}")
+                                await self.play_song(
+                                    query=saved_song.get("query"),
+                                    play_type=saved_song.get("play_type", "audio")
+                                )
                 t_rejoin = asyncio.create_task(_auto_rejoin_vc())
                 self.bg_tasks.add(t_rejoin)
                 t_rejoin.add_done_callback(self.bg_tasks.discard)
@@ -4652,6 +4726,11 @@ class UserBot:
                                                 logger.info(f"Sent welcome message {idx+1}/{len(welcome_to_send)} ({w_mode} mode) to {sender_id} from userbot {self.session_id}")
                                                 welcome_sent = True
                                                 just_welcomed = True
+                                            except ValueError as ve:
+                                                if "could not find the input entity" in str(ve).lower():
+                                                    logger.debug(f"Skipped welcome {idx+1} to {sender_id} (entity not cached): {ve}")
+                                                else:
+                                                    logger.warning(f"Could not send welcome message {idx+1} to {sender_id}: {ve}")
                                             except Exception as e:
                                                 logger.warning(f"Could not send welcome message {idx+1} to {sender_id}: {e}")
 
