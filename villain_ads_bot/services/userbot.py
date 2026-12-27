@@ -2425,7 +2425,7 @@ class UserBot:
         msg = f"Successfully left {max(left_count, 1)} voice chat(s)." if left_count > 0 else "Left all voice chats."
         return max(left_count, 1 if chats_to_leave else 0), msg
 
-    async def leave_all_groups(self, max_concurrent: int = 3) -> tuple:
+    async def leave_all_groups(self, max_concurrent: int = 2) -> tuple:
         """
         Leaves every group / supergroup this userbot is currently a member of.
         Broadcast channels are never touched.
@@ -2444,10 +2444,15 @@ class UserBot:
             logger.error(f"leave_all_groups: could not fetch dialogs for {self.session_id}: {e}")
             return 0, 0, 0
 
-        groups = [
-            d for d in dialogs
-            if d.is_group and not getattr(d.entity, "broadcast", False)
-        ]
+        groups = []
+        for d in dialogs:
+            if d.is_group and not getattr(d.entity, "broadcast", False):
+                groups.append(d.entity)
+            try:
+                d.message = None
+            except Exception:
+                pass
+        del dialogs
         total = len(groups)
         if total == 0:
             return 0, 0, 0
@@ -2461,33 +2466,34 @@ class UserBot:
         left_count = 0
         failed_count = 0
 
-        # Resolve "me" once instead of once per basic group.
+        # Resolve "me" once with strict timeout.
         try:
-            me_input = await self.client.get_input_entity("me")
+            me_input = await asyncio.wait_for(self.client.get_input_entity("me"), timeout=10.0)
         except Exception:
             me_input = None
 
         async def _do_leave(entity) -> bool:
             if isinstance(entity, Channel):
-                await self.client(LeaveChannelRequest(entity))
+                await asyncio.wait_for(self.client(LeaveChannelRequest(entity)), timeout=15.0)
                 return True
             if isinstance(entity, Chat):
-                me = me_input or await self.client.get_input_entity("me")
-                await self.client(DeleteChatUserRequest(chat_id=entity.id, user_id=me))
+                me = me_input or await asyncio.wait_for(self.client.get_input_entity("me"), timeout=10.0)
+                await asyncio.wait_for(self.client(DeleteChatUserRequest(chat_id=entity.id, user_id=me)), timeout=15.0)
                 return True
             # Exotic fallback (e.g. ChatForbidden / unknown group peer)
             try:
-                await self.client.delete_dialog(entity)
+                await asyncio.wait_for(self.client.delete_dialog(entity), timeout=15.0)
                 return True
             except Exception:
-                # Last resort: use the raw id
-                me = me_input or await self.client.get_input_entity("me")
-                await self.client(DeleteChatUserRequest(chat_id=getattr(entity, "id"), user_id=me))
+                me = me_input or await asyncio.wait_for(self.client.get_input_entity("me"), timeout=10.0)
+                await asyncio.wait_for(
+                    self.client(DeleteChatUserRequest(chat_id=getattr(entity, "id"), user_id=me)),
+                    timeout=15.0,
+                )
                 return True
 
-        async def _leave_one(d):
+        async def _leave_one(entity):
             nonlocal left_count, failed_count
-            entity = d.entity
             title = getattr(entity, "title", None) or getattr(d, "name", None) or f"Chat {d.id}"
             async with sem:
                 for attempt in range(3):

@@ -2134,34 +2134,86 @@ def register_handlers(client):
 
         progress_msg = await event.reply(
             f"<blockquote><b>» ⏳ Leaving All Groups On {len(sessions)} Userbot(s)</b>\n\n"
-            f"This can take several minutes. Please wait...</blockquote>",
+            f"• <b>Progress :</b> <code>0 / {len(sessions)}</code> bots done\n"
+            f"<i>Running in background — bot stays responsive!</i></blockquote>",
             parse_mode="html",
         )
 
         def _ident(s):
             return s.get("phone") or s.get("session_id")
 
-        async def _leave_all_one(s):
-            p = _ident(s)
-            if not p:
-                return None
-            try:
-                if not userbot_manager.is_bot_running(p):
-                    await asyncio.wait_for(userbot_manager.start_userbot(p, user_id), timeout=15.0)
-                bot = userbot_manager.find_running_bot(p)
-                if not bot:
-                    return (p, 0, 0, 0, "not running")
-                left, failed, total = await asyncio.wait_for(
-                    bot.leave_all_groups(), timeout=300.0
-                )
-                return (p, left, failed, total, "")
-            except Exception as exc:
-                logger.warning(f"all_slots_leftallgrp failed for {p}: {exc}")
-                return (p, 0, 0, 0, type(exc).__name__)
+        async def _run_leave_all_bg():
+            bot_sem = asyncio.Semaphore(3)
+            done_bots = 0
+            total_left = 0
+            total_failed = 0
+            total_groups = 0
+            last_edit = 0.0
 
-        results = await asyncio.gather(
-            *[_leave_all_one(s) for s in sessions], return_exceptions=True
-        )
+            async def _update_prog(force: bool = False):
+                nonlocal last_edit
+                now_t = time.time()
+                if not force and (now_t - last_edit < 3.0):
+                    return
+                last_edit = now_t
+                try:
+                    await progress_msg.edit(
+                        f"<blockquote><b>» ⏳ Leaving All Groups On {len(sessions)} Userbot(s)</b>\n\n"
+                        f"• <b>Bots Done :</b> <code>{done_bots} / {len(sessions)}</code>\n"
+                        f"• <b>Groups Left :</b> <b>{total_left}</b>\n"
+                        f"• <b>Failed :</b> <b>{total_failed}</b></blockquote>",
+                        parse_mode="html",
+                    )
+                except Exception:
+                    pass
+
+            async def _leave_all_one(s):
+                nonlocal done_bots, total_left, total_failed, total_groups
+                p = _ident(s)
+                if not p:
+                    done_bots += 1
+                    return None
+                async with bot_sem:
+                    try:
+                        if not userbot_manager.is_bot_running(p):
+                            await asyncio.wait_for(userbot_manager.start_userbot(p, user_id), timeout=15.0)
+                        bot = userbot_manager.find_running_bot(p)
+                        if not bot:
+                            return (p, 0, 0, 0, "not running")
+                        left, failed, total = await asyncio.wait_for(
+                            bot.leave_all_groups(), timeout=90.0
+                        )
+                        total_left += left
+                        total_failed += failed
+                        total_groups += total
+                        return (p, left, failed, total, "")
+                    except Exception as exc:
+                        logger.warning(f"all_slots_leftallgrp failed for {p}: {exc}")
+                        return (p, 0, 0, 0, type(exc).__name__)
+                    finally:
+                        done_bots += 1
+                        await _update_prog()
+
+            results = await asyncio.gather(
+                *[_leave_all_one(s) for s in sessions], return_exceptions=True
+            )
+            try:
+                await progress_msg.delete()
+            except Exception:
+                pass
+            flash = (
+                f"<blockquote><b>» 🚪 Leave All Groups Completed</b>\n\n"
+                f"• <b>Userbots :</b> <b>{len(sessions)}</b>\n"
+                f"• <b>Groups Left :</b> <b>{total_left}</b> / <b>{total_groups}</b>\n"
+                f"• <b>Failed :</b> <b>{total_failed}</b></blockquote>"
+            )
+            try:
+                await client.send_message(event.chat_id, flash, parse_mode="html")
+            except Exception:
+                pass
+
+        asyncio.create_task(_run_leave_all_bg())
+        return
 
         total_left = 0
         total_failed = 0
