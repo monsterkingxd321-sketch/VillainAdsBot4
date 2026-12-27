@@ -2051,6 +2051,8 @@ class UserBot:
             joined = False
             join_method = None
             if PYTGCALLS_AVAILABLE and PyTgCalls is not None:
+                _vc_step = "pytgcalls.start"
+                _vc_t0 = time.monotonic()
                 try:
                     pytg = await asyncio.wait_for(self.get_pytgcalls(), timeout=20.0)
                     if group_call and not isinstance(group_call, GroupCallDiscarded):
@@ -2068,18 +2070,21 @@ class UserBot:
                                         pass
                         except Exception as c_err:
                             logger.debug(f"Pre-caching call in join_voice_chat: {c_err}")
+                    _vc_step = "generate_silence"
                     silence_file = await generate_silence()
                     if silence_file and os.path.exists(silence_file):
                         try:
-                            # Stream looped silence infinitely so Telegram never disconnects the WebRTC connection!
+                            _vc_step = "pytgcalls.play(silence)"
+                            _vc_t0 = time.monotonic()
                             stream = MediaStream(silence_file, ffmpeg_parameters="-stream_loop -1")
                             await asyncio.wait_for(self._safe_play(pytg, full_chat_id, stream), timeout=15.0)
                             joined = True
                             join_method = "PyTgCalls"
                         except Exception as join_err:
+                            _vc_dt = time.monotonic() - _vc_t0
                             err_detail = str(join_err) or repr(join_err)
                             logger.warning(
-                                f"[VC-JOIN] {self.session_id}: PyTgCalls play failed for "
+                                f"[VC-JOIN] {self.session_id}: {_vc_step} failed after {_vc_dt:.1f}s for "
                                 f"{full_chat_id} ({type(join_err).__name__}: {err_detail}); "
                                 f"trying native MTProto fallback."
                             )
@@ -2097,7 +2102,11 @@ class UserBot:
                             except Exception:
                                 pass
                 except Exception as pytg_err:
-                    logger.warning(f"PyTgCalls join attempt failed: {pytg_err}. Falling back to native MTProto...")
+                    _vc_dt = time.monotonic() - _vc_t0
+                    logger.warning(
+                        f"[VC-JOIN] {self.session_id}: {_vc_step} failed after {_vc_dt:.1f}s "
+                        f"({type(pytg_err).__name__}: {str(pytg_err) or repr(pytg_err)}). Falling back to native MTProto..."
+                    )
 
             # 6. Fallback to native MTProto JoinGroupCallRequest
             if not joined:
@@ -2205,15 +2214,19 @@ class UserBot:
         try:
             # Full dialog list. Telethon keeps the entity cache warm, so repeat calls
             # are cheap. Fall back to a single bounded page when the server is slow.
-            try:
-                dialogs = await asyncio.wait_for(self.client.get_dialogs(limit=None), timeout=6.0)
-            except Exception:
-                dialogs = await asyncio.wait_for(self.client.get_dialogs(limit=200), timeout=4.0)
+            async with _dialog_fetch_semaphore:
+                dialogs = await asyncio.wait_for(self.client.get_dialogs(limit=50), timeout=8.0)
 
             group_dialogs = [
                 d for d in dialogs
                 if d.is_group and not getattr(d.entity, "broadcast", False)
             ]
+            for d in dialogs:
+                try:
+                    d.message = None
+                except Exception:
+                    pass
+            del dialogs
 
             pending = []
             # 1. Fast path: flags Telegram already sent us (covers the vast majority of VCs).
@@ -3200,7 +3213,7 @@ class UserBot:
             try:
                 logger.info(f"Fetching dialogs for userbot {self.session_id} to refresh groups cache...")
                 async with _dialog_fetch_semaphore:
-                    dialogs = await asyncio.wait_for(self.client.get_dialogs(limit=200), timeout=15.0)
+                    dialogs = await asyncio.wait_for(self.client.get_dialogs(limit=50), timeout=15.0)
                 self._consecutive_timeouts = 0
                 # Store lightweight descriptors only (NO full Dialog / Message / MessageEntityMention objects)
                 valid_groups = []

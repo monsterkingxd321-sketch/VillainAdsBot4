@@ -138,7 +138,7 @@ async def cleanup_loop():
     import gc
     while True:
         try:
-            # 1. Drop stale groups_cache AND trim Telethon _entity_cache to prevent unbounded RAM growth
+            # 1. Drop stale groups_cache AND trim Telethon _mb_entity_cache & MemorySession._entities
             now = time.time()
             try:
                 for _bot in set(userbot_manager._running_bots.values()):
@@ -149,16 +149,18 @@ async def cleanup_loop():
                         _bot.groups_cache_time = 0.0
                     _cl = getattr(_bot, "client", None)
                     if _cl is not None:
-                        _ec = getattr(_cl, "_entity_cache", None)
-                        if _ec is not None and hasattr(_ec, "clear"):
-                            _cache_dict = getattr(_ec, "cache", None)
-                            if isinstance(_cache_dict, dict) and len(_cache_dict) > 300:
-                                _cache_dict.clear()
                         _mb = getattr(_cl, "_mb_entity_cache", None)
                         if _mb is not None and hasattr(_mb, "hash_map"):
                             try:
-                                if len(_mb.hash_map) > 300:
+                                if len(_mb.hash_map) > 200:
                                     _mb.hash_map.clear()
+                            except Exception:
+                                pass
+                        _sess = getattr(_cl, "session", None)
+                        _ents = getattr(_sess, "_entities", None)
+                        if _ents is not None and len(_ents) > 300:
+                            try:
+                                _ents.clear()
                             except Exception:
                                 pass
             except Exception:
@@ -172,8 +174,12 @@ async def cleanup_loop():
             except Exception:
                 pass
 
-            # 2. Force Python Garbage Collection to reduce RAM usage on VPS
-            gc.collect()
+            # 2. Force Python Garbage Collection and log if GC itself stalls the loop
+            _gc_t0 = time.monotonic()
+            _gc_n = gc.collect()
+            _gc_dt = time.monotonic() - _gc_t0
+            if _gc_dt > 0.5:
+                print(f"[GC] collected={_gc_n} took={_gc_dt:.2f}s", flush=True)
             
             # 2. Disk Space Cleanup: delete old media from the downloads and
             #    the cache folder. The cleanup RECURSES into sub folders (the
@@ -554,19 +560,69 @@ async def main():
                 active_n = len([b for b in unique_bots if getattr(b, "is_running", False)])
                 pytg_n = len([b for b in unique_bots if getattr(b, "pytgcalls_client", None) is not None])
                 tasks_n = len(asyncio.all_tasks())
+                mb_total = 0
+                sess_ent_total = 0
+                q_total = 0
+                for _b in unique_bots:
+                    _cl = getattr(_b, "client", None)
+                    if _cl is None:
+                        continue
+                    _mb = getattr(_cl, "_mb_entity_cache", None)
+                    if _mb is not None and hasattr(_mb, "hash_map"):
+                        try:
+                            mb_total += len(_mb.hash_map)
+                        except Exception:
+                            pass
+                    _se = getattr(getattr(_cl, "session", None), "_entities", None)
+                    if _se is not None:
+                        try:
+                            sess_ent_total += len(_se)
+                        except Exception:
+                            pass
+                    _uq = getattr(_cl, "_updates_queue", None)
+                    if _uq is not None and hasattr(_uq, "qsize"):
+                        try:
+                            q_total += _uq.qsize()
+                        except Exception:
+                            pass
                 ram_str = ""
                 diag_str = ""
                 try:
                     import psutil
                     rss_mb = psutil.Process(os.getpid()).memory_info().rss / (1024 * 1024)
-                    ram_str = f" | RAM={rss_mb:.1f}MB"
+                    ram_str = f" | RAM={rss_mb:.1f}MB | mb_ec={mb_total} | sess_ent={sess_ent_total} | uq={q_total}"
                     if rss_mb > 500:
                         import gc as _gc
+                        import types as _types
                         from collections import Counter as _Counter
                         objs = _gc.get_objects()
                         top = _Counter(type(o).__name__ for o in objs).most_common(5)
                         top_fmt = ", ".join(f"{k}={v}" for k, v in top)
-                        diag_str = f" | objs={len(objs)} | top=[{top_fmt}]"
+                        # Exact 3-level referrer chain for 1 sample User and 1 sample TextPlain/MessageEntityMention
+                        def _trace(target_name):
+                            sample = next((o for o in objs if type(o).__name__ == target_name), None)
+                            if sample is None:
+                                return f"{target_name}:none"
+                            chain = [target_name]
+                            cur = sample
+                            for _ in range(3):
+                                refs = [
+                                    r for r in _gc.get_referrers(cur)
+                                    if r is not objs and not isinstance(r, (_types.FrameType, _types.ModuleType))
+                                ]
+                                if not refs:
+                                    break
+                                nxt = refs[0]
+                                if isinstance(nxt, dict):
+                                    ks = [str(k) for k in list(nxt.keys())[:4]]
+                                    chain.append(f"dict({','.join(ks)})")
+                                else:
+                                    chain.append(type(nxt).__name__)
+                                cur = nxt
+                            return "->".join(chain)
+                        t_user = _trace("User")
+                        t_tp = _trace("TextPlain") if any(k == "TextPlain" for k, _ in top) else _trace("MessageEntityMention")
+                        diag_str = f" | objs={len(objs)} | top=[{top_fmt}] | ref=[{t_user}; {t_tp}]"
                         del objs
                 except Exception:
                     pass
