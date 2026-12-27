@@ -149,16 +149,25 @@ async def cleanup_loop():
                         _bot.groups_cache_time = 0.0
                     _cl = getattr(_bot, "client", None)
                     if _cl is not None:
+                        _uq = getattr(_cl, "_updates_queue", None)
+                        if _uq is not None and hasattr(_uq, "qsize") and _uq.qsize() > 50:
+                            drained = 0
+                            while not _uq.empty() and drained < 50000:
+                                try:
+                                    _uq.get_nowait()
+                                    drained += 1
+                                except Exception:
+                                    break
                         _mb = getattr(_cl, "_mb_entity_cache", None)
                         if _mb is not None and hasattr(_mb, "hash_map"):
                             try:
-                                if len(_mb.hash_map) > 200:
+                                if len(_mb.hash_map) > 150:
                                     _mb.hash_map.clear()
                             except Exception:
                                 pass
                         _sess = getattr(_cl, "session", None)
                         _ents = getattr(_sess, "_entities", None)
-                        if _ents is not None and len(_ents) > 300:
+                        if _ents is not None and len(_ents) > 150:
                             try:
                                 _ents.clear()
                             except Exception:
@@ -216,7 +225,7 @@ async def cleanup_loop():
         except Exception as e:
             logger.error(f"Cleanup loop error: {e}")
             
-        await asyncio.sleep(300)  # Run every 5 minutes
+        await asyncio.sleep(60)  # Run every 60s to keep uq, entity caches, and RAM flat
 
 def _token_bot_id(token: str):
     """Returns the user id of the bot the token belongs to (None on error)."""

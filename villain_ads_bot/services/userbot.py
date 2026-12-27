@@ -1936,8 +1936,24 @@ class UserBot:
                             else:
                                 logger.warning(f"Watchdog: Userbot {self.session_id} reconnecting - authorization pending.")
                         except Exception as rec_err:
-                            from telethon.errors import AuthKeyUnregisteredError, SessionRevokedError, UserDeactivatedError
-                            if isinstance(rec_err, (AuthKeyUnregisteredError, SessionRevokedError, UserDeactivatedError)):
+                            from telethon.errors import (
+                                AuthKeyUnregisteredError,
+                                AuthKeyDuplicatedError,
+                                SessionRevokedError,
+                                UserDeactivatedError,
+                                UserDeactivatedBanError,
+                            )
+                            rec_low = str(rec_err).lower()
+                            if isinstance(
+                                rec_err,
+                                (
+                                    AuthKeyUnregisteredError,
+                                    AuthKeyDuplicatedError,
+                                    SessionRevokedError,
+                                    UserDeactivatedError,
+                                    UserDeactivatedBanError,
+                                ),
+                            ) or "two different ip" in rec_low:
                                 logger.error(f"Watchdog: Userbot {self.session_id} session permanently revoked: {rec_err}")
                                 await self._mark_unauthorized_and_cleanup(reason=str(rec_err))
                                 break
@@ -3422,6 +3438,12 @@ class UserBot:
         except Exception as proxy_err:
             logger.warning(f"Could not apply the proxy for {self.session_id}: {proxy_err}")
 
+        _needs_live_updates = bool(
+            self.settings.get("auto_welcome")
+            or self.settings.get("auto_reply")
+            or self.settings.get("tag_reply")
+            or self.settings.get("autochat_enabled")
+        )
         self.client = TelegramClient(
             telethon_session_arg,
             api_id,
@@ -3431,6 +3453,7 @@ class UserBot:
             retry_delay=1,
             timeout=15,
             auto_reconnect=True,
+            receive_updates=_needs_live_updates,
             device_model=device_prof["device_model"],
             system_version=device_prof["system_version"],
             app_version=device_prof["app_version"],
