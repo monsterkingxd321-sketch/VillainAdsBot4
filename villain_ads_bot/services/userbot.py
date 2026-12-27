@@ -3312,12 +3312,25 @@ class UserBot:
 
         # Restore session file from MongoDB if it was saved
         session_bytes = sess_data.get("session_bytes")
-        if session_bytes:
+        # Prefer compact StringSession stored in MongoDB (zero disk I/O, zero SQLite lock, instant startup)
+        session_string = sess_data.get("session_string")
+        session_bytes = sess_data.get("session_bytes")
+        telethon_session_arg = None
+
+        if session_string:
+            from telethon.sessions import StringSession
+            try:
+                telethon_session_arg = StringSession(session_string)
+            except Exception as ss_err:
+                logger.warning(f"Invalid session_string for {self.session_id}, falling back to file: {ss_err}")
+                telethon_session_arg = None
+
+        if telethon_session_arg is None and session_bytes:
             try:
                 os.makedirs(os.path.dirname(session_file), exist_ok=True)
                 with open(session_file, "wb") as f:
                     f.write(session_bytes)
-                
+
                 # Delete any stale SQLite journal/WAL files to prevent mismatch corruption
                 for suffix in ["-wal", "-shm", "-journal"]:
                     try:
@@ -3325,25 +3338,26 @@ class UserBot:
                             os.remove(session_file + suffix)
                     except Exception:
                         pass
-                        
+
                 logger.info(f"Restored session file from MongoDB to {session_file}")
             except Exception as e:
                 logger.error(f"Failed to restore session file from MongoDB to {session_file}: {e}")
 
-        if not os.path.exists(session_file):
-            # Fallback check in normalized_dir if original path didn't exist
-            if os.path.exists(expected_session_file):
-                session_file = expected_session_file
-                sess_data["session_file"] = session_file
-            else:
-                logger.error(f"Session file not found: {session_file} (tried expected: {expected_session_file})")
-                # Mark status stopped/unauthorized in database so it doesn't get retried
-                sess_data = database.get_session(self.session_id)
-                if sess_data:
-                    sess_data["status"] = "stopped"
-                    database.save_session(sess_data)
-                session_lock.release(self.session_id)
-                return False
+        if telethon_session_arg is None:
+            if not os.path.exists(session_file):
+                # Fallback check in normalized_dir if original path didn't exist
+                if os.path.exists(expected_session_file):
+                    session_file = expected_session_file
+                    sess_data["session_file"] = session_file
+                else:
+                    logger.error(f"Session file not found: {session_file} (tried expected: {expected_session_file})")
+                    sess_data = database.get_session(self.session_id)
+                    if sess_data:
+                        sess_data["status"] = "stopped"
+                        database.save_session(sess_data)
+                    session_lock.release(self.session_id)
+                    return False
+            telethon_session_arg = session_file
             
         # Spoof a deterministic device profile to avoid detection
         device_prof = utils.get_device_profile(self.session_id)
@@ -3396,11 +3410,11 @@ class UserBot:
             logger.warning(f"Could not apply the proxy for {self.session_id}: {proxy_err}")
 
         self.client = TelegramClient(
-            session_file, 
-            api_id, 
+            telethon_session_arg,
+            api_id,
             api_hash,
             connection=proxy_kwargs.pop("connection", ConnectionTcpObfuscated),
-            connection_retries=6,
+            connection_retries=4,
             retry_delay=1,
             timeout=15,
             auto_reconnect=True,
@@ -3411,41 +3425,63 @@ class UserBot:
             **proxy_kwargs
         )
         self.client.parse_mode = "html"
-        
-        # SQLite optimizations: use MEMORY journal to avoid detached WAL files
-        try:
-            conn = self.client.session._conn
-            if conn:
-                conn.execute("PRAGMA journal_mode=MEMORY;")
-                conn.execute("PRAGMA synchronous=NORMAL;")
-        except Exception as sqlite_opt_err:
-            logger.warning(f"Could not optimize SQLite session parameters: {sqlite_opt_err}")
-        
-        # NEW: Check if the sqlite file is locked by the OS.
-        # This prevents the main bot event loop from hanging indefinitely during connect()
-        import sqlite3
-        if os.path.exists(session_file):
-            test_conn = None
+
+        # SQLite optimizations & OS lock check apply ONLY when backed by a SQLite file
+        if isinstance(telethon_session_arg, str):
             try:
-                # Use timeout=0.1 so it fails fast without blocking the event loop
-                test_conn = sqlite3.connect(session_file, timeout=0.1)
-                test_conn.execute("BEGIN IMMEDIATE")
-                test_conn.commit()
-            except sqlite3.OperationalError as e:
-                if "database is locked" in str(e).lower() or "busy" in str(e).lower():
-                    logger.error(f"Cannot start userbot {self.session_id} because session file is locked by the OS.")
-                    # Return False so the manager doesn't crash the bot
-                    return False
-            finally:
-                if test_conn:
-                    try:
-                        test_conn.close()
-                    except Exception:
-                        pass
+                conn = self.client.session._conn
+                if conn:
+                    conn.execute("PRAGMA journal_mode=MEMORY;")
+                    conn.execute("PRAGMA synchronous=NORMAL;")
+            except Exception as sqlite_opt_err:
+                logger.warning(f"Could not optimize SQLite session parameters: {sqlite_opt_err}")
+
+            import sqlite3
+            if os.path.exists(session_file):
+                test_conn = None
+                try:
+                    test_conn = sqlite3.connect(session_file, timeout=0.1)
+                    test_conn.execute("BEGIN IMMEDIATE")
+                    test_conn.commit()
+                except sqlite3.OperationalError as e:
+                    if "database is locked" in str(e).lower() or "busy" in str(e).lower():
+                        logger.error(f"Cannot start userbot {self.session_id} because session file is locked by the OS.")
+                        return False
+                finally:
+                    if test_conn:
+                        try:
+                            test_conn.close()
+                        except Exception:
+                            pass
 
         try:
-            # Wrap connect() in wait_for with generous 25s timeout for high-concurrency hosting
-            await asyncio.wait_for(self.client.connect(), timeout=25.0)
+            try:
+                await asyncio.wait_for(self.client.connect(), timeout=20.0)
+            except asyncio.TimeoutError:
+                if proxy_kwargs:
+                    logger.warning(f"Proxy connect timed out for {self.session_id}; retrying direct connection...")
+                    try:
+                        await self.client.disconnect()
+                    except Exception:
+                        pass
+                    self.client = TelegramClient(
+                        telethon_session_arg,
+                        api_id,
+                        api_hash,
+                        connection=ConnectionTcpObfuscated,
+                        connection_retries=3,
+                        retry_delay=1,
+                        timeout=15,
+                        auto_reconnect=True,
+                        device_model=device_prof["device_model"],
+                        system_version=device_prof["system_version"],
+                        app_version=device_prof["app_version"],
+                        lang_code=device_prof.get("lang_code", "en"),
+                    )
+                    self.client.parse_mode = "html"
+                    await asyncio.wait_for(self.client.connect(), timeout=20.0)
+                else:
+                    raise
             
             # Check authorization with retry
             is_authorized = False
