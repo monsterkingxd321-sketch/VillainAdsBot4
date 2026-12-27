@@ -1961,13 +1961,16 @@ class UserBot:
                             await asyncio.sleep(10.0)
                             continue
                     else:
-                        # Send keep-alive ping to prevent Telegram idle timeout
+                        # Send keep-alive ping & mark Telegram account ONLINE (UpdateStatusRequest(offline=False))
                         try:
-                            me = await asyncio.wait_for(self.client.get_me(), timeout=10.0)
-                            if me:
-                                self.me_id = me.id
-                                if me.username:
-                                    self.username = me.username
+                            from telethon.tl.functions.account import UpdateStatusRequest
+                            await asyncio.wait_for(self.client(UpdateStatusRequest(offline=False)), timeout=10.0)
+                            if not getattr(self, "me_id", None):
+                                me = await asyncio.wait_for(self.client.get_me(), timeout=10.0)
+                                if me:
+                                    self.me_id = me.id
+                                    if me.username:
+                                        self.username = me.username
                         except Exception as ping_err:
                             from telethon.errors import AuthKeyUnregisteredError, SessionRevokedError, UserDeactivatedError
                             if isinstance(ping_err, (AuthKeyUnregisteredError, SessionRevokedError, UserDeactivatedError)):
@@ -3677,6 +3680,13 @@ class UserBot:
                 t_rejoin = asyncio.create_task(_auto_rejoin_vc())
                 self.bg_tasks.add(t_rejoin)
                 t_rejoin.add_done_callback(self.bg_tasks.discard)
+
+            # Mark account ONLINE immediately on startup (Telegram stays offline without this RPC)
+            try:
+                from telethon.tl.functions.account import UpdateStatusRequest
+                await asyncio.wait_for(self.client(UpdateStatusRequest(offline=False)), timeout=8.0)
+            except Exception:
+                pass
 
             database.save_session(sess_data)
             logger.info(f"Userbot {self.session_id} started successfully.")
