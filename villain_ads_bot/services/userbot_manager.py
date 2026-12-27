@@ -1,4 +1,5 @@
 import os
+import time
 import glob
 import logging
 import asyncio
@@ -258,9 +259,22 @@ async def start_all_running_bots():
         logger.warning(f"Could not import sessions from disk on startup: {e}")
     sessions = database.get_sessions()
     
+    import hashlib as _hashlib
+    shard_id = int(os.getenv("SHARD_ID", "0") or "0")
+    total_shards = max(1, int(os.getenv("TOTAL_SHARDS", "1") or "1"))
+    now_ts = time.time()
+
+    def _in_my_shard(sid: str) -> bool:
+        if total_shards <= 1:
+            return True
+        h = int(_hashlib.md5(str(sid).encode("utf-8")).hexdigest(), 16)
+        return (h % total_shards) == shard_id
+
     to_start = [
         s for s in sessions
-        if s.get("status") != "unauthorized"
+        if s.get("status") not in ("unauthorized", "dead")
+        and (float(s.get("flood_until") or 0) <= now_ts)
+        and _in_my_shard(s.get("session_id") or s.get("phone") or "")
         and (
             s.get("desired_running") is True
             or (
@@ -1663,7 +1677,8 @@ async def create_and_link_profile_channel(
             logger.warning(f"UpdatePersonalChannelRequest failed for {session_id}: {link_err}")
             linked_note = " (profile link skipped)"
 
-        # 4. Copy / forward messages from source channel if provided
+        # 4. Copy / forward ALL media types (voice, images, videos, video notes, audio, docs,
+        # stickers, GIFs, polls, albums/grouped_id) preserving exact formatting_entities!
         copied_cnt = 0
         if source_channel and str(source_channel).strip():
             src_raw = str(source_channel).strip()
@@ -1685,6 +1700,147 @@ async def create_and_link_profile_channel(
             else:
                 src_target = src_raw.lstrip("@").split("/")[0].split("?")[0].strip()
 
+            async def _clone_single_msg(m):
+                """Copies a single message preserving media type, voice_note, attributes & entities."""
+                from telethon.errors import ChatForwardsRestrictedError
+                from telethon.tl.types import (
+                    DocumentAttributeAudio,
+                    DocumentAttributeVideo,
+                    MessageMediaPoll,
+                    MessageMediaGeo,
+                    MessageMediaGeoLive,
+                    MessageMediaContact,
+                    MessageMediaVenue,
+                )
+                raw_txt = getattr(m, "raw_text", None) or ""
+                entities = getattr(m, "entities", None) or None
+                media = getattr(m, "media", None)
+
+                # Skip empty / service messages
+                if getattr(m, "action", None) or (not raw_txt and not media):
+                    return False
+
+                # Try direct zero-download copy first for media / text
+                if not media:
+                    await asyncio.wait_for(
+                        client.send_message(input_ch, raw_txt, formatting_entities=entities, link_preview=True),
+                        timeout=20.0,
+                    )
+                    return True
+
+                # Direct send for polls / geo / contact / venue (cannot be downloaded)
+                if isinstance(media, (MessageMediaPoll, MessageMediaGeo, MessageMediaGeoLive, MessageMediaContact, MessageMediaVenue)):
+                    try:
+                        await asyncio.wait_for(client.forward_messages(input_ch, m.id, src_ent, drop_author=True), timeout=20.0)
+                    except Exception:
+                        await asyncio.wait_for(client.forward_messages(input_ch, m.id, src_ent), timeout=20.0)
+                    return True
+
+                # Try fast forward without author first (preserves voice, stickers, GIFs, video notes, entities!)
+                try:
+                    await asyncio.wait_for(
+                        client.forward_messages(input_ch, m.id, src_ent, drop_author=True),
+                        timeout=25.0,
+                    )
+                    return True
+                except ChatForwardsRestrictedError:
+                    pass
+                except Exception as fwd_err:
+                    logger.debug(f"drop_author forward failed msg={m.id}: {type(fwd_err).__name__}: {fwd_err}")
+
+                # Fallback: stream download to temp file, re-upload with exact attributes & entities, then delete immediately
+                import tempfile as _tf
+                tmp_file = None
+                try:
+                    tmp_dir = _tf.mkdtemp(prefix="clone_")
+                    tmp_file = await asyncio.wait_for(client.download_media(m, file=tmp_dir), timeout=45.0)
+                    if not tmp_file or not os.path.exists(tmp_file):
+                        raise RuntimeError("download_media returned no file")
+
+                    is_voice = False
+                    is_video_note = False
+                    attrs = None
+                    doc = getattr(m, "document", None)
+                    if doc and getattr(doc, "attributes", None):
+                        attrs = doc.attributes
+                        for a in attrs:
+                            if isinstance(a, DocumentAttributeAudio) and getattr(a, "voice", False):
+                                is_voice = True
+                            if isinstance(a, DocumentAttributeVideo) and getattr(a, "round_message", False):
+                                is_video_note = True
+
+                    await asyncio.wait_for(
+                        client.send_file(
+                            input_ch,
+                            tmp_file,
+                            caption=raw_txt or None,
+                            formatting_entities=entities,
+                            attributes=attrs,
+                            voice_note=is_voice,
+                            video_note=is_video_note,
+                            force_document=False,
+                        ),
+                        timeout=60.0,
+                    )
+                    return True
+                finally:
+                    if tmp_file:
+                        import shutil as _sh
+                        try:
+                            parent = os.path.dirname(tmp_file)
+                            if parent and "clone_" in os.path.basename(parent):
+                                _sh.rmtree(parent, ignore_errors=True)
+                            elif os.path.exists(tmp_file):
+                                os.remove(tmp_file)
+                        except Exception:
+                            pass
+
+            async def _clone_album(album_msgs):
+                """Copies a media group/album together in exact order preserving caption & entities."""
+                from telethon.errors import ChatForwardsRestrictedError
+                album_msgs = sorted(album_msgs, key=lambda x: x.id)
+                ids = [x.id for x in album_msgs]
+                try:
+                    await asyncio.wait_for(
+                        client.forward_messages(input_ch, ids, src_ent, drop_author=True),
+                        timeout=35.0,
+                    )
+                    return len(ids)
+                except ChatForwardsRestrictedError:
+                    pass
+                except Exception as alb_err:
+                    logger.debug(f"Album drop_author forward failed ids={ids}: {alb_err}")
+
+                # Fallback: download all items to temp dir, upload as a single album, delete immediately
+                import tempfile as _tf
+                import shutil as _sh
+                tmp_dir = _tf.mkdtemp(prefix="clone_alb_")
+                try:
+                    files = []
+                    caption = None
+                    cap_entities = None
+                    for x in album_msgs:
+                        fp = await asyncio.wait_for(client.download_media(x, file=tmp_dir), timeout=45.0)
+                        if fp and os.path.exists(fp):
+                            files.append(fp)
+                        if not caption and (getattr(x, "raw_text", None) or ""):
+                            caption = x.raw_text
+                            cap_entities = getattr(x, "entities", None) or None
+                    if not files:
+                        return 0
+                    await asyncio.wait_for(
+                        client.send_file(
+                            input_ch,
+                            files,
+                            caption=caption,
+                            formatting_entities=cap_entities,
+                        ),
+                        timeout=90.0,
+                    )
+                    return len(files)
+                finally:
+                    _sh.rmtree(tmp_dir, ignore_errors=True)
+
             if src_target:
                 try:
                     src_ent = await asyncio.wait_for(client.get_entity(src_target), timeout=15.0)
@@ -1693,25 +1849,45 @@ async def create_and_link_profile_channel(
                         msg_obj = await asyncio.wait_for(client.get_messages(src_ent, ids=post_id), timeout=15.0)
                         if msg_obj:
                             msgs_to_copy = [msg_obj]
+                            # If the single post belongs to an album, fetch its neighboring album items too
+                            gid = getattr(msg_obj, "grouped_id", None)
+                            if gid:
+                                async for nm in client.iter_messages(src_ent, min_id=max(0, post_id - 10), max_id=post_id + 10):
+                                    if getattr(nm, "grouped_id", None) == gid and nm.id != msg_obj.id:
+                                        msgs_to_copy.append(nm)
+                                msgs_to_copy.sort(key=lambda x: x.id)
                     else:
-                        async for m in client.iter_messages(src_ent, limit=15):
+                        async for m in client.iter_messages(src_ent, limit=25):
                             if getattr(m, "action", None):
                                 continue
-                            if getattr(m, "text", None) or getattr(m, "media", None):
+                            if getattr(m, "raw_text", None) or getattr(m, "media", None):
                                 msgs_to_copy.append(m)
                         msgs_to_copy.reverse()
 
-                    for m in msgs_to_copy:
-                        try:
-                            await asyncio.wait_for(client.send_message(input_ch, m), timeout=20.0)
-                            copied_cnt += 1
-                        except Exception:
+                    # Group consecutive messages sharing grouped_id into albums
+                    idx_m = 0
+                    while idx_m < len(msgs_to_copy):
+                        cur = msgs_to_copy[idx_m]
+                        gid = getattr(cur, "grouped_id", None)
+                        if gid:
+                            album = [cur]
+                            idx_m += 1
+                            while idx_m < len(msgs_to_copy) and getattr(msgs_to_copy[idx_m], "grouped_id", None) == gid:
+                                album.append(msgs_to_copy[idx_m])
+                                idx_m += 1
                             try:
-                                await asyncio.wait_for(client.forward_messages(input_ch, m.id, src_ent), timeout=20.0)
-                                copied_cnt += 1
-                            except Exception:
-                                pass
-                        await asyncio.sleep(0.4)
+                                copied_cnt += await _clone_album(album)
+                            except Exception as alb_ex:
+                                logger.warning(f"Clone album failed gid={gid} ids={[x.id for x in album]}: {type(alb_ex).__name__}: {alb_ex}")
+                        else:
+                            idx_m += 1
+                            try:
+                                if await _clone_single_msg(cur):
+                                    copied_cnt += 1
+                            except Exception as single_ex:
+                                mtype = type(getattr(cur, "media", None)).__name__ if getattr(cur, "media", None) else "text"
+                                logger.warning(f"Clone msg failed id={cur.id} type={mtype}: {type(single_ex).__name__}: {single_ex}")
+                        await asyncio.sleep(0.35)
                 except Exception as copy_err:
                     logger.warning(f"Failed copying messages from {src_raw} for {session_id}: {copy_err}")
 

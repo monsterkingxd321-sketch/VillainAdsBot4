@@ -20,31 +20,78 @@ _INVALID_TARGET_TTL = 6 * 3600
 _INVALID_TARGET_MAX = 2000
 _invalid_target_cache: dict = {}
 
+class _LightGroup:
+    """Memory-minimal group descriptor replacing full Telethon Dialog objects (~100x less RAM)."""
+    __slots__ = ("id", "title", "name", "is_group", "is_channel", "is_user", "entity")
+
+    def __init__(self, chat_id: int, title: str, entity):
+        self.id = chat_id
+        self.title = title or f"Chat {chat_id}"
+        self.name = self.title
+        self.is_group = True
+        self.is_channel = False
+        self.is_user = False
+        self.entity = entity
+
+
+def _make_light_group(d) -> _LightGroup:
+    ent = d.entity
+    cid = d.id
+    title = d.title or getattr(ent, "title", None) or f"Chat {cid}"
+    # Replace full Channel/Chat entity with compact InputPeer (no photos, restrictions, or messages)
+    try:
+        from telethon.tl.types import InputPeerChannel, InputPeerChat, Channel
+        if isinstance(ent, Channel) and getattr(ent, "access_hash", None) is not None:
+            light_ent = InputPeerChannel(ent.id, ent.access_hash)
+        elif hasattr(ent, "id") and not hasattr(ent, "access_hash"):
+            light_ent = InputPeerChat(ent.id)
+        else:
+            light_ent = cid
+    except Exception:
+        light_ent = cid
+    # Detach heavy message/entity objects immediately
+    try:
+        d.message = None
+    except Exception:
+        pass
+    return _LightGroup(cid, title, light_ent)
+
+
 def _is_target_cached_invalid(key: str) -> bool:
     if not key:
         return False
     norm = str(key).strip().lower()
     exp = _invalid_target_cache.get(norm)
-    if exp is None:
-        return False
-    if time.time() >= exp:
+    if exp is not None:
+        if time.time() < exp:
+            return True
         _invalid_target_cache.pop(norm, None)
-        return False
-    return True
+    # Fall back to persistent MongoDB negative cache (survives restarts)
+    try:
+        if database.is_invalid_entity_db(norm):
+            _invalid_target_cache[norm] = time.time() + _INVALID_TARGET_TTL
+            return True
+    except Exception:
+        pass
+    return False
 
 def _mark_target_invalid(key: str, ttl: int = _INVALID_TARGET_TTL):
     if not key:
         return
     now_ts = time.time()
     if len(_invalid_target_cache) >= _INVALID_TARGET_MAX:
-        # Drop expired entries first, then oldest entries
         expired = [k for k, v in _invalid_target_cache.items() if now_ts >= v]
         for k in expired:
             _invalid_target_cache.pop(k, None)
         if len(_invalid_target_cache) >= _INVALID_TARGET_MAX:
             for k in list(_invalid_target_cache.keys())[:250]:
                 _invalid_target_cache.pop(k, None)
-    _invalid_target_cache[str(key).strip().lower()] = now_ts + ttl
+    norm = str(key).strip().lower()
+    _invalid_target_cache[norm] = now_ts + ttl
+    try:
+        database.mark_invalid_entity_db(norm, ttl_seconds=max(ttl, 86400))
+    except Exception:
+        pass
 
 # Auto-detect and append NodeJS to PATH on Windows if missing
 if sys.platform == "win32":
@@ -2030,9 +2077,10 @@ class UserBot:
                             joined = True
                             join_method = "PyTgCalls"
                         except Exception as join_err:
+                            err_detail = str(join_err) or repr(join_err)
                             logger.warning(
                                 f"[VC-JOIN] {self.session_id}: PyTgCalls play failed for "
-                                f"{full_chat_id} ({type(join_err).__name__}: {join_err}); "
+                                f"{full_chat_id} ({type(join_err).__name__}: {err_detail}); "
                                 f"trying native MTProto fallback."
                             )
                             # Free PyTgCalls/NTgCalls RAM if this bot is not in any other active VC
@@ -3148,13 +3196,19 @@ class UserBot:
                 async with _dialog_fetch_semaphore:
                     dialogs = await asyncio.wait_for(self.client.get_dialogs(limit=200), timeout=15.0)
                 self._consecutive_timeouts = 0
-                # Only include actual groups (basic groups and supergroups/megagroups).
-                # Broadcast channels MUST NEVER be included.
-                valid_groups = [
-                    d for d in dialogs
-                    if d.is_group and not getattr(d.entity, "broadcast", False)
-                ]
-                user_count = sum(1 for d in dialogs if d.is_user)
+                # Store lightweight descriptors only (NO full Dialog / Message / MessageEntityMention objects)
+                valid_groups = []
+                user_count = 0
+                for d in dialogs:
+                    if d.is_user:
+                        user_count += 1
+                    elif d.is_group and not getattr(d.entity, "broadcast", False):
+                        valid_groups.append(_make_light_group(d))
+                    else:
+                        try:
+                            d.message = None
+                        except Exception:
+                            pass
                 del dialogs
                 self.groups_cache = valid_groups
                 self.groups_cache_time = current_time
@@ -3177,20 +3231,27 @@ class UserBot:
                     "SessionRevokedError",
                     "AuthKeyDuplicatedError",
                 ) or "database disk image is malformed" in err_low:
-                    logger.error(f"Dead/corrupted session detected for {self.session_id} ({err_name}). Cleaning up...")
-                    if "database disk image is malformed" in err_low:
-                        sess_data = database.get_session(self.session_id)
-                        if sess_data and "session_bytes" in sess_data:
-                            del sess_data["session_bytes"]
-                            sess_data["status"] = "stopped"
-                            database.save_session(sess_data)
-                        try:
-                            os.remove(sess_data.get("session_file") or f"user_data/{self.me_id}/sessions/{self.session_id}.session")
-                        except Exception:
-                            pass
+                    logger.error(f"Dead/corrupted session detected for {self.session_id} ({err_name}). Marking dead...")
+                    dead_doc = database.get_session(self.session_id)
+                    if dead_doc:
+                        if "database disk image is malformed" in err_low and "session_bytes" in dead_doc:
+                            del dead_doc["session_bytes"]
+                        dead_doc["status"] = "dead"
+                        dead_doc["desired_running"] = False
+                        dead_doc["last_error"] = f"Dead session ({err_name})"
+                        database.save_session(dead_doc)
                     self.groups_cache = None
                     asyncio.create_task(self._mark_unauthorized_and_cleanup(f"Dead session ({err_name})"))
                     return []
+                fw_sec = _flood_wait_seconds(e)
+                if fw_sec:
+                    try:
+                        fw_doc = database.get_session(self.session_id)
+                        if fw_doc:
+                            fw_doc["flood_until"] = time.time() + int(fw_sec)
+                            database.save_session(fw_doc)
+                    except Exception:
+                        pass
                 # Track repeated timeouts so a stuck userbot does not retry endlessly
                 if isinstance(e, (asyncio.TimeoutError, TimeoutError)) or "timeout" in err_low:
                     self._consecutive_timeouts = getattr(self, "_consecutive_timeouts", 0) + 1

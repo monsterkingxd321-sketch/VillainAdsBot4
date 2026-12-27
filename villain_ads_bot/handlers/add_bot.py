@@ -1459,25 +1459,64 @@ def register_handlers(client):
                     pass
                 return
 
-            session_files = session_files[:max(remaining * 2, remaining + 10)]
-            pending_sessions, failures = [], []
+            import hashlib as _hashlib
             import shutil
+
+            # Fast local pass: convert every .session/.txt to compact StringSession locally
+            # and deduplicate by SHA-256 hash BEFORE opening any Telegram connections.
+            def _local_extract_and_dedupe(files_list):
+                unique_items = []
+                seen_hashes = set()
+                dup_local = 0
+                corrupt_local = []
+                for sf_path, sf_name in files_list:
+                    try:
+                        normalize_or_convert_session(sf_path)
+                        ss_str = None
+                        with open(sf_path, "rb") as _rf:
+                            raw_b = _rf.read()
+                        if raw_b.startswith(b"SQLite format 3\x00"):
+                            ss_str = database.sqlite_bytes_to_string_session(raw_b)
+                        else:
+                            cand_txt = raw_b.decode("utf-8", errors="ignore").strip()
+                            if len(cand_txt) >= 80 and " " not in cand_txt:
+                                ss_str = cand_txt
+                        if not ss_str:
+                            corrupt_local.append(f"{sf_name}: ❌ Invalid or corrupt session")
+                            continue
+                        h = _hashlib.sha256(ss_str.encode("utf-8")).hexdigest()
+                        if h in seen_hashes:
+                            dup_local += 1
+                            continue
+                        seen_hashes.add(h)
+                        unique_items.append((sf_path, sf_name, ss_str))
+                    except Exception as ex_l:
+                        corrupt_local.append(f"{sf_name}: ❌ {ex_l}")
+                return unique_items, dup_local, corrupt_local
+
+            unique_files, local_dups, local_corrupt = await asyncio.to_thread(_local_extract_and_dedupe, session_files)
+            pending_sessions, failures = [], list(local_corrupt)
+
+            if not unique_files:
+                summary = "<blockquote><b>» ❌ Session Fetch Failed</b>\n\n" + "\n".join(f"• {f}" for f in failures[:10]) + "</blockquote>"
+                try:
+                    await prog.edit(summary, parse_mode="html")
+                except Exception:
+                    await event.reply(summary, parse_mode="html")
+                await clean_login_state(user_id)
+                return
 
             dest_dir = utils.ensure_user_dir(user_id)
             os.makedirs(dest_dir, exist_ok=True)
 
             total_files = len(session_files)
-            sem = asyncio.Semaphore(6)
+            unique_files = unique_files[:remaining] if remaining > 0 else unique_files
+            sem = asyncio.Semaphore(12)
 
-            async def _fetch_one_session(idx: int, sf_path: str, sf_name: str):
+            async def _fetch_one_session(idx: int, sf_path: str, sf_name: str, ss_str: str = None):
                 async with sem:
-                    try:
-                        await asyncio.to_thread(normalize_or_convert_session, sf_path)
-                    except Exception as norm_err:
-                        logger.debug(f"Normalization check error for {sf_name}: {norm_err}")
-
                     last_err = None
-                    for attempt in range(2):
+                    for attempt in range(1):
                         temp_test_id = f"test_{user_id}_{int(time.time())}_{idx}_{attempt}_{uuid.uuid4().hex[:6]}"
                         temp_test_path = os.path.join(dest_dir, f"{temp_test_id}.session")
                         test_client = None
@@ -1496,21 +1535,22 @@ def register_handlers(client):
                                     login_kwargs["connection"] = proxy_tool.get_connection_class(login_proxy)
 
                             test_client = TelegramClient(
-                                temp_test_path[:-8] if temp_test_path.endswith(".session") else temp_test_path,
+                                StringSession(ss_str) if ss_str else temp_test_path[:-8],
                                 api_id,
                                 api_hash,
+                                receive_updates=False,
                                 device_model=dev_prof["device_model"],
                                 system_version=dev_prof["system_version"],
                                 app_version=dev_prof["app_version"],
                                 lang_code=dev_prof.get("lang_code", "en"),
                                 **login_kwargs
                             )
-                            await asyncio.wait_for(test_client.connect(), timeout=15.0)
-                            is_auth = await asyncio.wait_for(test_client.is_user_authorized(), timeout=10.0)
+                            await asyncio.wait_for(test_client.connect(), timeout=8.0)
+                            is_auth = await asyncio.wait_for(test_client.is_user_authorized(), timeout=6.0)
                             if not is_auth:
                                 raise Exception("Session is not authorized / revoked on Telegram")
 
-                            me = await asyncio.wait_for(test_client.get_me(), timeout=10.0)
+                            me = await asyncio.wait_for(test_client.get_me(), timeout=6.0)
                             if not me:
                                 raise Exception("Failed to fetch Telegram account profile")
 
@@ -1534,6 +1574,7 @@ def register_handlers(client):
                                 "sf_name": sf_name,
                                 "dest_dir": dest_dir,
                                 "temp_test_path": temp_test_path,
+                                "session_string": ss_str,
                                 "phone_actual": phone_actual,
                                 "has_phone": has_phone,
                                 "name": name,
@@ -1585,7 +1626,7 @@ def register_handlers(client):
                 pass
 
             fetch_results = await asyncio.gather(
-                *[_fetch_one_session(idx, sf_path, sf_name) for idx, (sf_path, sf_name) in enumerate(session_files)],
+                *[_fetch_one_session(idx, sf_path, sf_name, ss_str) for idx, (sf_path, sf_name, ss_str) in enumerate(unique_files)],
                 return_exceptions=True
             )
             import gc
@@ -1593,7 +1634,7 @@ def register_handlers(client):
 
             seen_me_ids = set()
             seen_phones = set()
-            dup_count = 0
+            dup_count = local_dups
             for res in fetch_results:
                 if isinstance(res, Exception):
                     failures.append(f"❌ {type(res).__name__}: {res}")

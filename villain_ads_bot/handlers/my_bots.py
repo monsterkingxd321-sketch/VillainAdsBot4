@@ -5039,7 +5039,7 @@ def register_handlers(client):
         
         # --- ✨ Extra Features: Profile Channel Creation (Single & All) ---
         if action == "WAITING_EXTRA_CHAN_NAME":
-            cname = (event.text or "").strip()
+            cname = (getattr(event, "raw_text", None) or event.text or "").strip()
             if not cname:
                 await event.reply("<blockquote><b>» ❌ Channel Name Cannot Be Empty.</b></blockquote>", parse_mode="html")
                 return
@@ -5089,7 +5089,7 @@ def register_handlers(client):
             return
 
         elif action == "WAITING_ALL_EXTRA_CHAN_NAME":
-            raw_names = (event.text or "").strip()
+            raw_names = (getattr(event, "raw_text", None) or event.text or "").strip()
             names_list = [x.strip() for x in raw_names.split(",") if x.strip()]
             if not names_list:
                 await event.reply("<blockquote><b>» ❌ Channel Name(s) Cannot Be Empty.</b></blockquote>", parse_mode="html")

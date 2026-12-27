@@ -2343,131 +2343,123 @@ def register_handlers(client):
             # 6.3.b Global Main Bot Broadcast
             elif action == "WAITING_FOR_BROADCAST":
                 _admin_action_states.pop(user_id, None)
-                prog_msg = await event.reply("<blockquote><b>» 📢 MAIN BOT BROADCAST IN PROGRESS</b>\n\nSending message to all registered bot users...</blockquote>")
-                
+                prog_msg = await event.reply("<blockquote><b>» 📢 MAIN BOT BROADCAST IN PROGRESS</b>\n\nLoading real deduplicated users from MongoDB...</blockquote>")
+
                 broadcast_message = event.message
-                raw_users = database.get_all_users()
-                
-                # Deduplicate by user_id
-                seen_uids = set()
-                all_users = []
-                for u in raw_users:
-                    uid = u.get("user_id")
-                    if uid and uid not in seen_uids:
-                        seen_uids.add(uid)
-                        all_users.append(u)
-                
+                total_db_docs, all_users, pre_blocked, invalid_docs = await asyncio.to_thread(database.get_broadcast_users)
+
                 async def _run_bot_broadcast():
-                    total_users = len(all_users)
-                    if not total_users:
+                    import time as _bc_time
+                    from collections import Counter as _Counter
+                    from telethon.errors import (
+                        UserIsBlockedError,
+                        InputUserDeactivatedError,
+                        PeerIdInvalidError,
+                    )
+
+                    total_unique = len(all_users)
+                    if not total_unique:
                         try:
-                            await prog_msg.edit("❌ No users found in database to broadcast.")
+                            await prog_msg.edit(
+                                f"<blockquote><b>» ❌ No Reachable Users Found</b>\n\n"
+                                f"• <b>Total DB Docs:</b> <b>{total_db_docs}</b>\n"
+                                f"• <b>Previously Blocked:</b> <b>{pre_blocked}</b>\n"
+                                f"• <b>Invalid/Duplicate:</b> <b>{invalid_docs}</b></blockquote>"
+                            )
                         except Exception:
                             pass
                         return
 
                     stats = {
-                        "success": 0,
+                        "delivered": 0,
+                        "blocked": 0,
                         "failed": 0,
-                        "processed": 0
+                        "processed": 0,
                     }
-                    lock = asyncio.Lock()
+                    err_counts = _Counter()
+                    started_at = _bc_time.monotonic()
                     stop_reporter = asyncio.Event()
+                    bc_sem = asyncio.Semaphore(20)  # Safe high-speed concurrency (~20-25 msg/s)
 
-                    # Queue-based worker pool (parallel, but strictly rate-limited so bot never freezes)
-                    queue = asyncio.Queue()
-                    for u in all_users:
-                        queue.put_nowait(u)
+                    async def _send_one(u):
+                        uid = u.get("user_id")
+                        if not uid:
+                            stats["failed"] += 1
+                            stats["processed"] += 1
+                            err_counts["MissingUserID"] += 1
+                            return
 
-                    NUM_WORKERS = 4  # 4 parallel workers
-                    # 4 workers with 0.15s sleep between sends = ~20 msgs/second max (safe under Telegram 30/s limit)
-
-                    async def _worker():
-                        while not queue.empty():
-                            try:
-                                u = queue.get_nowait()
-                            except asyncio.QueueEmpty:
-                                break
-
-                            uid = u.get("user_id")
-                            if not uid:
-                                async with lock:
-                                    stats["failed"] += 1
-                                    stats["processed"] += 1
-                                queue.task_done()
-                                continue
-
+                        async with bc_sem:
                             target_peer = None
-                            # 1. Stored access_hash is fastest (0 network roundtrips)
                             if u.get("access_hash"):
                                 try:
                                     from telethon.tl.types import InputPeerUser
                                     target_peer = InputPeerUser(int(uid), int(u["access_hash"]))
                                 except Exception:
                                     pass
-
-                            # 2. Try Telethon internal cache / entity lookup safely
                             if not target_peer:
                                 try:
-                                    target_peer = await asyncio.wait_for(client.get_input_entity(int(uid)), timeout=2.0)
+                                    target_peer = await asyncio.wait_for(client.get_input_entity(int(uid)), timeout=2.5)
                                 except Exception:
                                     if u.get("username"):
                                         try:
-                                            target_peer = await asyncio.wait_for(client.get_input_entity(u["username"]), timeout=2.0)
+                                            target_peer = await asyncio.wait_for(client.get_input_entity(u["username"]), timeout=2.5)
                                         except Exception:
                                             pass
-
                             if not target_peer:
-                                async with lock:
-                                    stats["failed"] += 1
-                                    stats["processed"] += 1
-                                queue.task_done()
-                                continue
+                                target_peer = int(uid)
 
-                            sent = False
-                            try:
-                                await client.send_message(target_peer, broadcast_message)
-                                sent = True
-                            except FloodWaitError as fwe:
-                                wait_time = min(fwe.seconds, 20)
-                                logger.warning(f"Broadcast flood wait {wait_time}s on bot token, pausing worker...")
-                                await asyncio.sleep(wait_time)
+                            for attempt in range(2):
                                 try:
-                                    await client.send_message(target_peer, broadcast_message)
-                                    sent = True
-                                except Exception:
-                                    pass
-                            except Exception as err:
-                                logger.debug(f"Failed to send broadcast to user {uid}: {err}")
-
-                            async with lock:
-                                if sent:
-                                    stats["success"] += 1
-                                else:
+                                    await asyncio.wait_for(
+                                        client.send_message(target_peer, broadcast_message),
+                                        timeout=15.0,
+                                    )
+                                    stats["delivered"] += 1
+                                    break
+                                except FloodWaitError as fwe:
+                                    if attempt == 0:
+                                        await asyncio.sleep(min(int(fwe.seconds) + 1, 30))
+                                        continue
                                     stats["failed"] += 1
-                                stats["processed"] += 1
-                            queue.task_done()
+                                    err_counts["FloodWaitError"] += 1
+                                    break
+                                except (UserIsBlockedError, InputUserDeactivatedError, PeerIdInvalidError) as blk_err:
+                                    stats["blocked"] += 1
+                                    err_counts[type(blk_err).__name__] += 1
+                                    database.mark_user_blocked(uid, True)
+                                    break
+                                except Exception as send_err:
+                                    ename = type(send_err).__name__
+                                    if "blocked" in str(send_err).lower() or "deactivated" in str(send_err).lower():
+                                        stats["blocked"] += 1
+                                        err_counts[ename] += 1
+                                        database.mark_user_blocked(uid, True)
+                                    else:
+                                        stats["failed"] += 1
+                                        err_counts[ename] += 1
+                                    break
+                            stats["processed"] += 1
+                            await asyncio.sleep(0.04)
 
-                            # Delay to maintain smooth rate limiting and keep event loop free
-                            await asyncio.sleep(0.15)
-
-                    # Isolated progress updater loop
                     async def _reporter_loop():
                         while not stop_reporter.is_set():
                             try:
-                                await asyncio.sleep(3.5)
+                                await asyncio.sleep(3.0)
                                 if stop_reporter.is_set():
                                     break
-                                async with lock:
-                                    p_cnt = stats["processed"]
-                                    s_cnt = stats["success"]
-                                    f_cnt = stats["failed"]
+                                elapsed = max(0.1, _bc_time.monotonic() - started_at)
+                                p_cnt = stats["processed"]
+                                speed = p_cnt / elapsed
                                 await prog_msg.edit(
                                     f"<blockquote><b>» 📢 MAIN BOT BROADCAST IN PROGRESS</b>\n\n"
-                                    f"👥 <b>Processed:</b> <code>[{p_cnt} / {total_users}]</code>\n"
-                                    f"✅ <b>Delivered:</b> <code>{s_cnt}</code>\n"
-                                    f"❌ <b>Failed / Skipped:</b> <code>{f_cnt}</code>\n\n"
-                                    f"⚡ <i>Broadcasting in background in parallel without blocking bot...</i></blockquote>"
+                                    f"🗄 <b>Total DB Docs:</b> <code>{total_db_docs}</code> (Blocked skipped: <code>{pre_blocked}</code>)\n"
+                                    f"👥 <b>Unique Reachable:</b> <code>{total_unique}</code>\n"
+                                    f"📊 <b>Processed:</b> <code>{p_cnt} / {total_unique}</code>\n"
+                                    f"✅ <b>Delivered (Active):</b> <code>{stats['delivered']}</code>\n"
+                                    f"🚫 <b>Blocked/Deactivated:</b> <code>{stats['blocked']}</code>\n"
+                                    f"❌ <b>Failed:</b> <code>{stats['failed']}</code>\n"
+                                    f"⚡ <b>Speed:</b> <code>{speed:.1f} msg/s</code> | <b>Elapsed:</b> <code>{elapsed:.1f}s</code></blockquote>"
                                 )
                             except asyncio.CancelledError:
                                 break
@@ -2475,22 +2467,27 @@ def register_handlers(client):
                                 pass
 
                     reporter_task = asyncio.create_task(_reporter_loop())
-                    workers = [asyncio.create_task(_worker()) for _ in range(NUM_WORKERS)]
-                    
-                    await asyncio.gather(*workers, return_exceptions=True)
+                    await asyncio.gather(*[_send_one(u) for u in all_users], return_exceptions=True)
                     stop_reporter.set()
                     reporter_task.cancel()
 
-                    async with lock:
-                        s_cnt = stats["success"]
-                        f_cnt = stats["failed"]
+                    elapsed = max(0.1, _bc_time.monotonic() - started_at)
+                    speed = stats["processed"] / elapsed
+                    top_err = ""
+                    if err_counts:
+                        tk, tv = err_counts.most_common(1)[0]
+                        top_err = f"\n⚠️ <b>Top Error:</b> <code>{tk} ({tv})</code>"
 
                     report = (
                         f"<blockquote><b>» 📢 MAIN BOT BROADCAST COMPLETED</b>\n\n"
-                        f"👥 <b>Total Target Users:</b> <b>{total_users}</b>\n"
-                        f"✅ <b>Successfully Sent:</b> <b>{s_cnt}</b>\n"
-                        f"❌ <b>Failed (Blocked/Deleted/Unresolved):</b> <b>{f_cnt}</b>\n"
-                        f"⚡ <b>Status:</b> <b>Completed Smoothly in Parallel</b></blockquote>"
+                        f"🗄 <b>Total DB Docs:</b> <b>{total_db_docs}</b>\n"
+                        f"👥 <b>Unique Reachable:</b> <b>{total_unique}</b>\n"
+                        f"🚫 <b>Pre-Skipped Blocked:</b> <b>{pre_blocked}</b> | <b>Invalid/Dup:</b> <b>{invalid_docs}</b>\n"
+                        f"📊 <b>Processed:</b> <b>{stats['processed']}</b>\n"
+                        f"✅ <b>Delivered (Active):</b> <b>{stats['delivered']}</b>\n"
+                        f"🚫 <b>Newly Blocked/Deactivated:</b> <b>{stats['blocked']}</b>\n"
+                        f"❌ <b>Failed:</b> <b>{stats['failed']}</b>{top_err}\n"
+                        f"⏱ <b>Elapsed:</b> <b>{elapsed:.1f}s</b> | ⚡ <b>Speed:</b> <b>{speed:.1f} msg/s</b></blockquote>"
                     )
                     try:
                         await prog_msg.edit(report)
@@ -2499,8 +2496,7 @@ def register_handlers(client):
                             await event.reply(report)
                         except Exception:
                             pass
-                        
-                import asyncio
+
                 asyncio.create_task(_run_bot_broadcast())
                 return
                     

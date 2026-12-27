@@ -138,13 +138,37 @@ async def cleanup_loop():
     import gc
     while True:
         try:
-            # 1. Drop stale groups_cache from idle userbots to keep RAM low on 1 GB containers
+            # 1. Drop stale groups_cache AND trim Telethon _entity_cache to prevent unbounded RAM growth
             now = time.time()
             try:
                 for _bot in set(userbot_manager._running_bots.values()):
-                    if _bot and getattr(_bot, "groups_cache", None) and (now - getattr(_bot, "groups_cache_time", 0.0) > 600):
+                    if not _bot:
+                        continue
+                    if getattr(_bot, "groups_cache", None) and (now - getattr(_bot, "groups_cache_time", 0.0) > 600):
                         _bot.groups_cache = None
                         _bot.groups_cache_time = 0.0
+                    _cl = getattr(_bot, "client", None)
+                    if _cl is not None:
+                        _ec = getattr(_cl, "_entity_cache", None)
+                        if _ec is not None and hasattr(_ec, "clear"):
+                            _cache_dict = getattr(_ec, "cache", None)
+                            if isinstance(_cache_dict, dict) and len(_cache_dict) > 300:
+                                _cache_dict.clear()
+                        _mb = getattr(_cl, "_mb_entity_cache", None)
+                        if _mb is not None and hasattr(_mb, "hash_map"):
+                            try:
+                                if len(_mb.hash_map) > 300:
+                                    _mb.hash_map.clear()
+                            except Exception:
+                                pass
+            except Exception:
+                pass
+
+            # 1b. Safely auto-migrate bloated SQLite session_bytes -> compact StringSession in batches
+            try:
+                migrated, _ = await asyncio.to_thread(database.migrate_sqlite_sessions_to_string, 25)
+                if migrated:
+                    logger.info(f"Migrated {migrated} SQLite session_bytes blob(s) to compact StringSession.")
             except Exception:
                 pass
 
@@ -536,7 +560,7 @@ async def main():
                     import psutil
                     rss_mb = psutil.Process(os.getpid()).memory_info().rss / (1024 * 1024)
                     ram_str = f" | RAM={rss_mb:.1f}MB"
-                    if rss_mb > 600:
+                    if rss_mb > 500:
                         import gc as _gc
                         from collections import Counter as _Counter
                         objs = _gc.get_objects()

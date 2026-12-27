@@ -134,6 +134,20 @@ def db_init():
         except Exception as idx_err:
             logger.warning(f"Could not create index on payments.(user_id,status): {idx_err}")
 
+        # Scale indexes for 1,000-2,000+ userbot sessions
+        for idx_field in ("status", "flood_until"):
+            try:
+                _db.sessions.create_index(idx_field)
+            except Exception as idx_err:
+                logger.warning(f"Could not create index on sessions.{idx_field}: {idx_err}")
+
+        # Persistent negative cache for invalid/unreachable -100... targets (24h TTL)
+        try:
+            _db.invalid_entities.create_index("key", unique=True)
+            _db.invalid_entities.create_index("expires_at", expireAfterSeconds=0)
+        except Exception as idx_err:
+            logger.warning(f"Could not create indexes on invalid_entities: {idx_err}")
+
         logger.info("Database indexes checked/created successfully.")
         
         # Initialize default settings if not exists
@@ -203,6 +217,219 @@ def save_user(user_data: Dict[str, Any]):
 
 def get_all_users() -> List[Dict[str, Any]]:
     return list(_db.users.find({}))
+
+
+def get_broadcast_users():
+    """
+    Returns (total_docs, reachable_users, blocked_count, invalid_count) using a
+    lightweight projection and deduplicating by integer user_id.
+    """
+    if _db is None:
+        return 0, [], 0, 0
+    cursor = _db.users.find(
+        {},
+        {"_id": 0, "user_id": 1, "username": 1, "access_hash": 1, "is_blocked": 1},
+    )
+    total_docs = 0
+    blocked = 0
+    invalid = 0
+    seen = set()
+    reachable = []
+    for doc in cursor:
+        total_docs += 1
+        uid = doc.get("user_id")
+        try:
+            uid_int = int(uid)
+        except (TypeError, ValueError):
+            invalid += 1
+            continue
+        if uid_int <= 0 or uid_int in seen:
+            invalid += 1
+            continue
+        seen.add(uid_int)
+        if doc.get("is_blocked"):
+            blocked += 1
+            continue
+        doc["user_id"] = uid_int
+        reachable.append(doc)
+    return total_docs, reachable, blocked, invalid
+
+
+def mark_user_blocked(user_id: int, blocked: bool = True):
+    """Marks a user as blocked/deactivated in MongoDB asynchronously."""
+    if _db is None or not user_id:
+        return
+    try:
+        uid = int(user_id)
+    except (TypeError, ValueError):
+        return
+    def _write():
+        try:
+            _db.users.update_one({"user_id": uid}, {"$set": {"is_blocked": bool(blocked)}})
+        except Exception as e:
+            logger.debug(f"mark_user_blocked({uid}) failed: {e}")
+    _db_write_executor.submit(_write)
+
+
+def is_invalid_entity_db(key: str) -> bool:
+    """Checks the persistent MongoDB negative cache for an unreachable target."""
+    if _db is None or not key:
+        return False
+    try:
+        from datetime import datetime, timezone
+        doc = _db.invalid_entities.find_one(
+            {"key": str(key).strip().lower()},
+            {"_id": 0, "expires_at": 1},
+        )
+        if not doc:
+            return False
+        exp = doc.get("expires_at")
+        if exp and hasattr(exp, "timestamp"):
+            return exp.timestamp() > datetime.now(timezone.utc).timestamp()
+        return True
+    except Exception:
+        return False
+
+
+def mark_invalid_entity_db(key: str, ttl_seconds: int = 86400):
+    """Persists an invalid/unreachable target in MongoDB with a TTL expiry (default 24h)."""
+    if _db is None or not key:
+        return
+    norm = str(key).strip().lower()
+    def _write():
+        try:
+            from datetime import datetime, timedelta, timezone
+            exp = datetime.now(timezone.utc) + timedelta(seconds=int(ttl_seconds))
+            _db.invalid_entities.update_one(
+                {"key": norm},
+                {"$set": {"key": norm, "expires_at": exp}},
+                upsert=True,
+            )
+        except Exception:
+            pass
+    _db_write_executor.submit(_write)
+
+
+def sqlite_bytes_to_string_session(raw_bytes: bytes) -> Optional[str]:
+    """
+    Pure-local conversion of a Telethon/Pyrogram SQLite .session blob into a
+    compact ~350-byte Telethon StringSession (ZERO Telegram RPCs).
+    """
+    if not raw_bytes or not isinstance(raw_bytes, (bytes, bytearray)):
+        return None
+    import sqlite3
+    import tempfile
+    from telethon.sessions import StringSession
+    from telethon.crypto import AuthKey
+
+    dc_map = {
+        1: ("149.154.175.53", 443),
+        2: ("149.154.167.51", 443),
+        3: ("149.154.175.100", 443),
+        4: ("149.154.167.92", 443),
+        5: ("91.108.56.130", 443),
+    }
+    tmp_path = None
+    try:
+        fd, tmp_path = tempfile.mkstemp(suffix=".session")
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw_bytes)
+        conn = sqlite3.connect(tmp_path)
+        cur = conn.cursor()
+        cur.execute("PRAGMA table_info(sessions)")
+        cols = [r[1] for r in cur.fetchall()]
+        if "dc_id" not in cols or "auth_key" not in cols:
+            conn.close()
+            return None
+        if "server_address" in cols and "port" in cols:
+            cur.execute("SELECT dc_id, server_address, port, auth_key FROM sessions LIMIT 1")
+            row = cur.fetchone()
+            conn.close()
+            if not row or not row[3]:
+                return None
+            dc_id, srv, port, auth_key = int(row[0] or 2), row[1], int(row[2] or 443), bytes(row[3])
+            if not srv:
+                srv, port = dc_map.get(dc_id, ("149.154.167.51", 443))
+        else:
+            cur.execute("SELECT dc_id, auth_key FROM sessions LIMIT 1")
+            row = cur.fetchone()
+            conn.close()
+            if not row or not row[1]:
+                return None
+            dc_id, auth_key = int(row[0] or 2), bytes(row[1])
+            srv, port = dc_map.get(dc_id, ("149.154.167.51", 443))
+
+        if len(auth_key) != 256:
+            return None
+        ss = StringSession()
+        ss.set_dc(dc_id, srv, port)
+        ss.auth_key = AuthKey(data=auth_key)
+        encoded = ss.save()
+        return encoded if encoded else None
+    except Exception:
+        return None
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
+
+
+def migrate_sqlite_sessions_to_string(limit: int = 500) -> tuple[int, int]:
+    """
+    Safely converts bloated SQLite `session_bytes` docs in MongoDB to compact
+    ~350-byte `session_string`, unsetting `session_bytes` ONLY after verifying
+    conversion succeeded. Returns (converted, failed).
+    """
+    if _db is None:
+        return 0, 0
+    converted = 0
+    failed = 0
+    cursor = _db.sessions.find(
+        {"session_bytes": {"$exists": True, "$ne": None}},
+        {"session_id": 1, "session_bytes": 1, "session_string": 1},
+    ).limit(limit)
+    for doc in cursor:
+        sid = doc.get("session_id")
+        if doc.get("session_string"):
+            _db.sessions.update_one({"_id": doc["_id"]}, {"$unset": {"session_bytes": ""}})
+            converted += 1
+            continue
+        raw = doc.get("session_bytes")
+        ss_str = sqlite_bytes_to_string_session(raw)
+        if ss_str:
+            _db.sessions.update_one(
+                {"_id": doc["_id"]},
+                {"$set": {"session_string": ss_str}, "$unset": {"session_bytes": ""}},
+            )
+            converted += 1
+        else:
+            logger.debug(f"Could not migrate session_bytes for {sid}")
+            failed += 1
+    if converted:
+        _cached_get_sessions.clear()
+        _cached_sessions.clear()
+    return converted, failed
+
+
+def bulk_upsert_sessions(records: List[Dict[str, Any]]) -> int:
+    """Fast MongoDB bulk_write upsert for captured session records."""
+    if _db is None or not records:
+        return 0
+    from pymongo import UpdateOne
+    ops = []
+    for rec in records:
+        sid = rec.get("session_id")
+        if not sid:
+            continue
+        ops.append(UpdateOne({"session_id": sid}, {"$set": rec}, upsert=True))
+    if not ops:
+        return 0
+    res = _db.sessions.bulk_write(ops, ordered=False)
+    _cached_get_sessions.clear()
+    _cached_sessions.clear()
+    return len(ops)
 
 _cached_sessions = {}
 
