@@ -536,8 +536,18 @@ async def main():
     if os.getenv("SKIP_AUTOSTART", "").strip().lower() in ("1", "true", "yes"):
         print("[*] SKIP_AUTOSTART is set - the userbots are NOT resumed.", flush=True)
     else:
-        print("[*] Resuming active userbots in background...", flush=True)
-        t1 = asyncio.create_task(userbot_manager.start_all_running_bots())
+        _autostart_delay = max(0.0, float(os.getenv("AUTOSTART_DELAY_SEC", "10") or "10"))
+        async def _delayed_autostart():
+            if _autostart_delay > 0:
+                print(
+                    f"[*] Waiting {_autostart_delay:.0f}s before resuming userbots "
+                    f"(gives previous container time to disconnect)...",
+                    flush=True,
+                )
+                await asyncio.sleep(_autostart_delay)
+            print("[*] Resuming active userbots in background...", flush=True)
+            await userbot_manager.start_all_running_bots()
+        t1 = asyncio.create_task(_delayed_autostart())
         background_tasks.add(t1)
         t1.add_done_callback(background_tasks.discard)
     

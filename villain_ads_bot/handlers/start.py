@@ -147,7 +147,7 @@ async def show_main_menu(event, user_id):
             else:
                 await event.respond(text, buttons=buttons)
     except Exception as e:
-        logger.warning(f"Could not edit the main menu ({e}) - sending it as a new message.")
+        logger.debug(f"Could not edit the main menu ({e}) - sending it as a new message.")
         try:
             await event.respond(text, buttons=buttons)
         except Exception as respond_err:

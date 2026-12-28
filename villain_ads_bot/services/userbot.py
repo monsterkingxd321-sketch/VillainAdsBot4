@@ -142,6 +142,49 @@ from villain_ads_bot.core import utils
 
 logger = logging.getLogger(__name__)
 
+# Bounded negative cache for chats where a userbot cannot write (muted/read-only)
+_write_forbidden_chats: Dict[tuple, float] = {}
+_WRITE_FORBIDDEN_TTL_SEC = 6 * 3600
+_WRITE_FORBIDDEN_MAX = 2000
+
+
+def _is_write_forbidden(session_id: str, chat_id) -> bool:
+    if not chat_id:
+        return False
+    key = (str(session_id), int(chat_id))
+    exp = _write_forbidden_chats.get(key)
+    if exp is None:
+        return False
+    if exp <= time.time():
+        _write_forbidden_chats.pop(key, None)
+        return False
+    return True
+
+
+def _mark_write_forbidden(session_id: str, chat_id) -> None:
+    if not chat_id:
+        return
+    now = time.time()
+    if len(_write_forbidden_chats) >= _WRITE_FORBIDDEN_MAX:
+        # Evict expired first, then oldest entries
+        expired = [k for k, v in _write_forbidden_chats.items() if v <= now]
+        for k in expired:
+            _write_forbidden_chats.pop(k, None)
+        if len(_write_forbidden_chats) >= _WRITE_FORBIDDEN_MAX:
+            for k in list(_write_forbidden_chats.keys())[: _WRITE_FORBIDDEN_MAX // 4]:
+                _write_forbidden_chats.pop(k, None)
+    _write_forbidden_chats[(str(session_id), int(chat_id))] = now + _WRITE_FORBIDDEN_TTL_SEC
+
+
+async def _safe_disconnect(client, timeout: float = 5.0) -> None:
+    """Safely awaits client.disconnect() with a timeout so recv_loop tasks do not leak."""
+    if client is None:
+        return
+    try:
+        await asyncio.wait_for(client.disconnect(), timeout=timeout)
+    except Exception:
+        pass
+
 # --- Pytgcalls Telethon Update AttributeError Monkey-Patch ---
 try:
     from pytgcalls.mtproto.telethon_client import TelethonClient
@@ -1848,27 +1891,31 @@ class UserBot:
             if self.is_running and getattr(self, "autochat_task", None) is None:
                 self.autochat_task = asyncio.create_task(self.autochat_loop())
 
-    async def _mark_unauthorized_and_cleanup(self, reason: str = "❌ Account session expired or requires re-login."):
+    async def _mark_unauthorized_and_cleanup(
+        self,
+        reason: str = "❌ Account session expired or requires re-login.",
+        status: str = "unauthorized",
+    ):
         """
-        Marks an unauthorized session safely in the database and stops it,
+        Marks an unauthorized/dead session safely in the database and stops it,
         WITHOUT deleting session files or credentials so user data is never lost.
         """
-        logger.warning(f"Marking userbot session {self.session_id} as unauthorized: {reason}")
+        logger.warning(f"Marking userbot session {self.session_id} as {status}: {reason}")
         self.is_running = False
         
-        # 1. Disconnect client cleanly
+        # 1. Disconnect client cleanly with timeout so Connection._recv_loop does not leak
         if self.client:
             try:
-                await self.client.disconnect()
+                await _safe_disconnect(self.client, timeout=5.0)
             except Exception as e:
                 logger.debug(f"Error disconnecting client during auth-cleanup for {self.session_id}: {e}")
         
         # 2. Update status in MongoDB database (preserving session_bytes and session file)
         sess_data = database.get_session(self.session_id)
         if sess_data:
-            sess_data["status"] = "unauthorized"
+            sess_data["status"] = status
             sess_data["desired_running"] = False
-            sess_data["last_error"] = reason
+            sess_data["last_error"] = str(reason)[:300]
             database.save_session(sess_data)
                     
         # 3. Remove from manager's running bots list locally
@@ -1955,7 +2002,7 @@ class UserBot:
                                 ),
                             ) or "two different ip" in rec_low:
                                 logger.error(f"Watchdog: Userbot {self.session_id} session permanently revoked: {rec_err}")
-                                await self._mark_unauthorized_and_cleanup(reason=str(rec_err))
+                                await self._mark_unauthorized_and_cleanup(reason=str(rec_err), status="dead")
                                 break
                             logger.warning(f"Watchdog: Userbot {self.session_id} temporary reconnect error: {rec_err}. Will retry in 10s...")
                             await asyncio.sleep(10.0)
@@ -1972,10 +2019,26 @@ class UserBot:
                                     if me.username:
                                         self.username = me.username
                         except Exception as ping_err:
-                            from telethon.errors import AuthKeyUnregisteredError, SessionRevokedError, UserDeactivatedError
-                            if isinstance(ping_err, (AuthKeyUnregisteredError, SessionRevokedError, UserDeactivatedError)):
+                            from telethon.errors import (
+                                AuthKeyUnregisteredError,
+                                AuthKeyDuplicatedError,
+                                SessionRevokedError,
+                                UserDeactivatedError,
+                                UserDeactivatedBanError,
+                            )
+                            ping_low = str(ping_err).lower()
+                            if isinstance(
+                                ping_err,
+                                (
+                                    AuthKeyUnregisteredError,
+                                    AuthKeyDuplicatedError,
+                                    SessionRevokedError,
+                                    UserDeactivatedError,
+                                    UserDeactivatedBanError,
+                                ),
+                            ) or "two different ip" in ping_low:
                                 logger.error(f"Watchdog: Userbot {self.session_id} session permanently revoked during ping: {ping_err}")
-                                await self._mark_unauthorized_and_cleanup(reason=str(ping_err))
+                                await self._mark_unauthorized_and_cleanup(reason=str(ping_err), status="dead")
                                 break
                             logger.debug(f"Watchdog: Keepalive ping failed for {self.session_id}: {ping_err}")
 
@@ -3499,10 +3562,7 @@ class UserBot:
             except asyncio.TimeoutError:
                 if proxy_kwargs:
                     logger.warning(f"Proxy connect timed out for {self.session_id}; retrying direct connection...")
-                    try:
-                        await self.client.disconnect()
-                    except Exception:
-                        pass
+                    await _safe_disconnect(self.client, timeout=5.0)
                     self.client = TelegramClient(
                         telethon_session_arg,
                         api_id,
@@ -3690,54 +3750,47 @@ class UserBot:
 
             database.save_session(sess_data)
             logger.info(f"Userbot {self.session_id} started successfully.")
-            import gc
-            gc.collect()
             return True
         except asyncio.TimeoutError:
             logger.error(f"Timeout starting userbot {self.session_id} (connection took too long)")
             self.is_running = False
-            if self.client:
-                try:
-                    await self.client.disconnect()
-                except Exception:
-                    pass
+            await _safe_disconnect(self.client, timeout=5.0)
             await self._mark_start_failed("Session start timed out")
             session_lock.release(self.session_id)
             return False
         except Exception as e:
             err_name = type(e).__name__
-            if "AuthKeyDuplicated" in err_name:
+            err_low = str(e).lower()
+            if "AuthKeyDuplicated" in err_name or "two different ip" in err_low:
                 # The session is dead for good - the account has to log in again.
                 logger.error(
                     f"Session {self.session_id} was used from two different IPs "
                     f"at the same time and can no longer be used. The account "
                     f"has to log in again."
                 )
-                try:
-                    _sess = database.get_session(self.session_id)
-                    if _sess:
-                        _sess["status"] = "unauthorized"
-                        _sess["last_error"] = (
-                            "AuthKeyDuplicatedError - the session was used from two "
-                            "different IPs at the same time. Log the account in again."
-                        )
-                        database.save_session(_sess)
-                except Exception:
-                    pass
+                await self._mark_unauthorized_and_cleanup(
+                    reason=(
+                        "AuthKeyDuplicatedError - the session was used from two "
+                        "different IPs at the same time. Log the account in again."
+                    ),
+                    status="dead",
+                )
                 session_lock.release(self.session_id)
                 return False
             logger.error(f"Failed to start userbot {self.session_id}: {e}")
             self.is_running = False
-            if self.client:
-                try:
-                    await self.client.disconnect()
-                except Exception:
-                    pass
+            await _safe_disconnect(self.client, timeout=5.0)
             
             err_class = e.__class__.__name__
-            if err_class in ("UserDeactivatedError", "AuthKeyUnregisteredError", "SessionRevokedError", "SessionExpiredError"):
+            if err_class in (
+                "UserDeactivatedError",
+                "UserDeactivatedBanError",
+                "AuthKeyUnregisteredError",
+                "SessionRevokedError",
+                "SessionExpiredError",
+            ):
                 logger.warning(f"Detected deactivated/revoked session {self.session_id} on startup. Performing cleanup.")
-                await self._mark_unauthorized_and_cleanup()
+                await self._mark_unauthorized_and_cleanup(reason=str(e), status="dead")
             else:
                 await self._mark_start_failed(str(e))
             session_lock.release(self.session_id)
@@ -5049,6 +5102,9 @@ class UserBot:
                     chat_cooldown = safe_interval
                     user_cooldown = max(60.0, safe_interval * 2.0)
 
+                    if _is_write_forbidden(self.session_id, event.chat_id):
+                        return
+
                     async with self._auto_reply_lock:
                         now = time.time()
                         last_user_time = self.tag_user_cooldown.get(user_key, 0)
@@ -5151,7 +5207,12 @@ class UserBot:
                             self._last_reply_ts = time.time() + 120.0
                         except Exception as reply_err:
                             self._last_reply_ts = time.time()
-                            logger.warning(f"Could not send auto-reply in chat {event.chat_id}: {reply_err}")
+                            err_low = str(reply_err).lower()
+                            if isinstance(reply_err, ChatWriteForbiddenError) or "you can't write in this chat" in err_low:
+                                _mark_write_forbidden(self.session_id, event.chat_id)
+                                logger.debug(f"Auto-reply skipped & cached read-only chat {event.chat_id} for {self.session_id}: {reply_err}")
+                            else:
+                                logger.warning(f"Could not send auto-reply in chat {event.chat_id}: {reply_err}")
 
     async def broadcast_round(self, progress_msg=None, delay: float = None,
                               force: bool = False) -> dict:
@@ -5226,6 +5287,9 @@ class UserBot:
                     break
                 # Only broadcast to groups, strictly skip broadcast channels
                 if getattr(g.entity, "broadcast", False) or not getattr(g, "is_group", False):
+                    continue
+                if _is_write_forbidden(self.session_id, getattr(g, "id", None)):
+                    stats["skipped"] += 1
                     continue
                 # A manual broadcast (force) always runs, even when the
                 # automatic broadcast is switched off.
@@ -5352,8 +5416,10 @@ class UserBot:
                     stats["failed"] += 1
                 except (UserBannedInChannelError, ChatWriteForbiddenError, ChannelPrivateError,
                         ChannelInvalidError, ChatIdInvalidError, UserNotParticipantError,
-                        ValueError):
+                        ValueError) as send_skip_err:
                     stats["failed"] += 1
+                    if isinstance(send_skip_err, ChatWriteForbiddenError) or "you can't write in this chat" in str(send_skip_err).lower():
+                        _mark_write_forbidden(self.session_id, getattr(g, "id", None))
                     # Do not retry a chat the account can never post in on
                     # every round - drop it from the cache.
                     try:
